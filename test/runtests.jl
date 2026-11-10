@@ -1,6 +1,6 @@
 using Test
-using TACT
+using tact
 
-@testset "TACT" begin
-    @test TACT isa Module
+@testset "tact" begin
+    @test tact isa Module
 end

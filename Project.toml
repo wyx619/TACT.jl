@@ -1,10 +1,11 @@
-name = "TACT"
+name = "tact"
 uuid = "71222f4a-8eca-4c17-be80-bed21cb589c1"
 authors = ["FFishCar <wth0322@hotmail.com>"]
-version = "0.1.0"
+version = "1.0.0"
+description = "TACT is a tool for stochastic polytomy resolution, and generates complete phylogenies from incomplete ones. It uses birth-death-sampling estimators across an ultrametric phylogeny to generate branching times for unsampled taxa, using taxonomic information to compatibly place these unsampled taxa onto a backbone phylogeny."
 
 [compat]
-julia = "1.10"
+julia = "1"
 
 [extras]
 Test = "8dfed614-e22c-5e08-85e1-65c5234f0b40"
