@@ -1,0 +1,13 @@
+name = "TACT"
+uuid = "71222f4a-8eca-4c17-be80-bed21cb589c1"
+authors = ["FFishCar <wth0322@hotmail.com>"]
+version = "0.1.0"
+
+[compat]
+julia = "1.10"
+
+[extras]
+Test = "8dfed614-e22c-5e08-85e1-65c5234f0b40"
+
+[targets]
+test = ["Test"]
