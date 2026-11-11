@@ -362,8 +362,10 @@ end
 
 @testset "tree: ages and binary checks" begin
     t = read_newick("((A:1,B:1):1,C:2);")
-    @test get_ages(t, t.root) ≈ [1.0]
-    @test get_ages(t, t.root; include_root=true) ≈ [2.0, 1.0]
+    # Upstream get_ages includes the seed node's own (crown) age.
+    @test get_ages(t, t.root) ≈ [2.0, 1.0]
+    @test get_ages(t, t.root; include_root=true) ≈ [2.0, 2.0, 1.0]
+    @test get_ages(t, Int32(2)) ≈ [1.0]
     @test is_binary(t, t.root)
     @test isempty(get_short_branches(t, t.root))
     @test !is_binary(read_newick("((A:1,B:1,C:1):1,D:2);"),
@@ -412,4 +414,131 @@ end
     @test is_binary(t, t.root)
     @test check_ultrametric(t) === t
     @test_throws ArgumentError fill_new_taxa!(t, Int32(1), ["P"], [1.0, 2.0])
+end
+
+# ---------------------------------------------------------------------------
+# Stage 3: placement
+# ---------------------------------------------------------------------------
+
+const SMALL_TAXONOMY =
+    "((((A,B)Genus1,(C,D)Genus2)Family1,((E,F)Genus3,(G,H)Genus4)Family2)'__TAXONOMIC_ROOT__');"
+const SMALL_BACKBONE = "((A:1,B:1):1,(E:1,F:1):1);"
+
+@testset "placement: rate estimates" begin
+    tax = read_newick(SMALL_TAXONOMY)
+    bb = read_newick(SMALL_BACKBONE)
+    rates = run_precalcs(tax, bb)
+    @test length(rates) == 7
+    @test rates.order[1] == ROOT
+    @test haskey(rates, "Genus2") && haskey(rates, "Genus4")
+    @test rates["Genus1"].ccp == 1.0
+    @test rates["Genus1"].source == "from Family1 (cherry)"
+    @test rates["Genus2"].ccp == 0.0
+    @test rates["Genus2"].source == "from Family1 (unsampled)"
+    @test rates["Family1"].ccp ≈ 1 - 4 / 9
+    @test occursin("crown capture probability", rates["Family1"].source)
+    @test rates["Family1"].birth ≈ rates[ROOT].birth
+    @test all(isfinite(rates[k].birth) for k in rates.order)
+
+    # Yule branch forces a zero death rate.
+    ry = run_precalcs(tax, bb; yule=true)
+    @test ry["Family1"].death == 0.0
+end
+
+@testset "placement: get_new_branching_times" begin
+    tax = read_newick(SMALL_TAXONOMY)
+    bb = read_newick(SMALL_BACKBONE)
+    rates = run_precalcs(tax, bb)
+    taxon_node = Int32(3)                       # Family1
+    node = get_monophyletic_node(bb, Set(["A", "B"]))
+    @test node == 2
+    times = get_new_branching_times(MersenneTwister(1), rates, bb, node, tax,
+                                    taxon_node; num_new_times=3)
+    @test length(times) == 3
+    @test all(isfinite, times)
+    @test issorted(times; rev=true)
+    # ccp < min_ccp raises the upper bound to the parent's age.
+    @test rates["Family1"].ccp < 0.8
+    @test maximum(times) <= bb.age[Int(bb.parent_of_node[Int(node)])] + 1e-9
+end
+
+@testset "placement: graft_clade!" begin
+    g = read_newick(SMALL_BACKBONE)
+    node = get_monophyletic_node(g, Set(["A", "B"]))
+    crown = graft_clade!(g, node, [1.8, 0.9], ["X", "Y"];
+                         stem=true, rng=MersenneTwister(1))
+    @test g.ntips == 6
+    @test sort(g.tip_labels) == ["A", "B", "E", "F", "X", "Y"]
+    @test is_binary(g, g.root)
+    @test check_ultrametric(g) === g
+    @test g.age[Int(crown)] ≈ 1.8
+    @test g.age[Int(tip_id(g, "X"))] == 0.0
+    @test g.age[Int(tip_id(g, "Y"))] == 0.0
+    assert_consistent(g)
+    @test count(g.edge_locked) >= 1          # crown subtree edges are locked
+
+    # An age above the clade's crown is only placeable with stem=true.
+    @test_throws ArgumentError graft_clade!(read_newick(SMALL_BACKBONE),
+        Int32(2), [1.8, 0.9], ["X", "Y"]; stem=false, rng=MersenneTwister(1))
+    @test_throws ArgumentError graft_clade!(read_newick(SMALL_BACKBONE),
+        Int32(2), [1.5], ["X", "Y"]; stem=true, rng=MersenneTwister(1))
+end
+
+@testset "placement: add_missing_taxa / make_replicate" begin
+    tax = read_newick(SMALL_TAXONOMY)
+    bb = read_newick(SMALL_BACKBONE)
+    rates = run_precalcs(tax, bb)
+    tree, report = make_replicate(bb, tax, rates, 0.8, 42)
+
+    @test tree.ntips == 8
+    @test sort(tree.tip_labels) == sort(tax.tip_labels)
+    @test is_binary(tree, tree.root)
+    @test check_ultrametric(tree) === tree
+    assert_consistent(tree)
+    @test report.added == 4
+    @test length(report.rows) == 4
+    @test occursin("Added 4 species", report_summary(report))
+    # The backbone is never modified.
+    @test bb.ntips == 4 && sort(bb.tip_labels) == ["A", "B", "E", "F"]
+
+    # Deterministic in the seed.
+    t2, _ = make_replicate(bb, tax, rates, 0.8, 42)
+    t3, _ = make_replicate(bb, tax, rates, 0.8, 7)
+    @test write_newick(tree; internal_labels=false) == write_newick(t2; internal_labels=false)
+    @test write_newick(tree; internal_labels=false) != write_newick(t3; internal_labels=false)
+end
+
+@testset "placement: report and CSV" begin
+    tax = read_newick(SMALL_TAXONOMY)
+    bb = read_newick(SMALL_BACKBONE)
+    rates = run_precalcs(tax, bb)
+    r = PlacementReport(tax, bb.tip_labels)
+    @test r.expected["C"] == "Family1"
+    @test r.parents["Family1"] == ROOT
+    @test r.parents[ROOT] === nothing
+
+    intruders = taxon_not_monophyletic!(r, "Genus2", ["A", "B", "X"], ["C", "D"])
+    @test intruders == ["A", "B"]
+    @test r.not_monophyletic["Genus2"] == ["A", "B"]
+
+    placed!(r, ["C", "D"], "Family1"; new_clade="Genus2")
+    @test r.added == 2
+    @test r.rows[1][1] == "C"
+    @test r.rows[1][2] == "Family1"
+    @test r.rows[1][5] == "Genus2"
+    @test r.rows[1][4] == 0
+
+    mktempdir() do d
+        rp = joinpath(d, "rates.csv")
+        pp = joinpath(d, "placements.csv")
+        write_rates(rp, rates)
+        write_placements(pp, r)
+        rl = readlines(rp)
+        @test rl[1] == "taxon,birth,death,ccp,source"
+        @test length(rl) == length(rates) + 1
+        @test startswith(rl[2], "__TAXONOMIC_ROOT__,")
+        pl = readlines(pp)
+        @test pl[1] == join(tact.PLACEMENT_FIELDS, ",")
+        @test length(pl) == 3
+    end
 end

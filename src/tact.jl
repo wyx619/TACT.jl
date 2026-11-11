@@ -6,6 +6,7 @@ include("taxonomy.jl")
 include("validation.jl")
 include("rates.jl")
 include("tree.jl")
+include("placement.jl")
 
 export CompactTree
 export normalize_label, name_key, clean_name, written_name, spelling_clashes
@@ -23,5 +24,9 @@ export DisjointConstraintError, descendant_nodes, get_leaf_ids, get_tip_labels
 export mrca, is_monophyletic, get_monophyletic_node, get_ages, is_binary
 export get_short_branches, get_age_intervals, get_min_age
 export lock_clade!, unlock_clade!, is_fully_locked, graft!, fill_new_taxa!
+export Rate, Rates, get_birth_death_rates, run_precalcs, get_new_branching_times
+export graft_clade!, ladderize!, add_missing_taxa, make_replicate
+export PlacementReport, placed!, taxon_not_monophyletic!
+export write_rates, write_placements, report_summary
 
 end # module tact

@@ -106,15 +106,21 @@ end
 """
     get_ages(tree, node; include_root=false) -> Vector{Float64}
 
-Ages of the internal nodes below `node`, descending; optionally append
-`node`'s own age. Feeds `optim_bd` / `optim_yule` (upstream `get_ages`).
+Ages of all internal nodes in the subtree rooted at `node`, descending,
+**including `node` itself** when it is internal. This mirrors upstream
+`get_ages`: DendroPy's `ageorder_iter(include_leaves=False)` includes the seed
+node, so the crown age of the clade is always the first (oldest) element.
+
+Upstream's `include_root=True` appends `node`'s age a second time (that flag is
+only used by the `check`/TOML-config commands); we reproduce it here for
+fidelity. Feeds `optim_bd` / `optim_yule` and `get_new_times`.
 """
 function get_ages(tree::CompactTree, node::Int32; include_root::Bool=false)
     ages = Float64[]
-    for d in descendant_nodes(tree, node)
+    for d in descendant_nodes(tree, node; include_self=true)
         tree.is_tip[Int(d)] || push!(ages, tree.age[Int(d)])
     end
-    include_root && push!(ages, tree.age[Int(node)])
+    include_root && !tree.is_tip[Int(node)] && push!(ages, tree.age[Int(node)])
     sort!(ages; rev=true)
     return ages
 end
