@@ -303,10 +303,10 @@ alphabetical order, under a single `ROOT` node.
 """
 function to_newick(tax::Taxonomy)
     function walk(name::AbstractString, clade::Union{Clade, Nothing})
-        clade === nothing && return _newick_label(name)
+        clade === nothing && return _newick_label(name; quote_underscores=true)
         kids = sort(collect(keys(clade.children)))
         inner = join([walk(k, clade.children[k]) for k in kids], ",")
-        return "(" * inner * ")" * _newick_label(name)
+        return "(" * inner * ")" * _newick_label(name; quote_underscores=true)
     end
     return "(" * walk(ROOT, tax.root) * ");"
 end

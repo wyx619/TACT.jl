@@ -495,15 +495,24 @@ function serialize_tree(node::N) where {N <: NewickTree.Node}
 end
 
 """
-    _newick_label(label) -> String
+    _newick_label(label; quote_underscores=false) -> String
 
 Format a label for Newick output: spaces become underscores, and labels
-containing Newick-reserved characters are single-quoted with doubled quotes.
-Mirrors the upstream `quote()` helper.
+containing reserved characters are single-quoted with doubled quotes.
+
+Two quoting regimes exist upstream and `quote_underscores` selects between
+them. Upstream writes finished trees through DendroPy's writer, which quotes
+only `( ) [ ] ' : ; , "` — a bare underscore is legal, so
+`write_newick`/`write_nexus` default to that. The taxonomy tree writer
+(`to_newick`, upstream `tact_build_taxonomic_tree`) uses the stricter
+`cli_taxonomy.quote`, which also quotes underscores — pass
+`quote_underscores=true` to reproduce that (it is why the taxonomic root
+comes out as `'__TAXONOMIC_ROOT__'`).
 """
-function _newick_label(label::AbstractString)
+function _newick_label(label::AbstractString; quote_underscores::Bool=false)
     s = String(label)
-    if occursin(r"[()\[\]':;,_\"\t\r\n]", s)
+    pattern = quote_underscores ? r"[()\[\]':;,_\"\t\r\n]" : r"[()\[\]':;,\"\t\r\n]"
+    if occursin(pattern, s)
         return "'" * replace(s, "'" => "''") * "'"
     end
     return replace(s, " " => "_")
@@ -521,13 +530,16 @@ function _branch_length_string(tree::CompactTree, node::Int32)
 end
 
 """
-    write_newick(tree; internal_labels=true) -> String
+    write_newick(tree; internal_labels=true, quote_underscores=false) -> String
 
 Serialize a `CompactTree` to a Newick string. An explicit event stack is used
 instead of recursion so that deeply ladderized trees do not overflow the
-stack. Set `internal_labels=false` to omit taxonomic rank labels.
+stack. Set `internal_labels=false` to omit taxonomic rank labels, and
+`quote_underscores=true` for the stricter taxonomy-tree quoting (upstream
+`cli_taxonomy.quote`, which also quotes underscores; see `_newick_label`).
 """
-function write_newick(tree::CompactTree; internal_labels::Bool=true)
+function write_newick(tree::CompactTree; internal_labels::Bool=true,
+                      quote_underscores::Bool=false)
     io = IOBuffer()
     # Events are node ids (emit a subtree) or literal strings (emit verbatim).
     events = Vector{Any}()
@@ -537,13 +549,16 @@ function write_newick(tree::CompactTree; internal_labels::Bool=true)
         if ev isa Integer
             node = Int32(ev)
             if tree.is_tip[Int(node)]
-                print(io, _newick_label(tree.node_labels[Int(node)]))
+                print(io, _newick_label(tree.node_labels[Int(node)];
+                                        quote_underscores=quote_underscores))
                 print(io, _branch_length_string(tree, node))
             else
                 kids = tree.children[Int(node)]
                 # Push in reverse so popping yields "(", children, ")", label, length.
                 push!(events, _branch_length_string(tree, node))
-                push!(events, internal_labels ? _newick_label(tree.node_labels[Int(node)]) : "")
+                push!(events, internal_labels ?
+                       _newick_label(tree.node_labels[Int(node)];
+                                     quote_underscores=quote_underscores) : "")
                 push!(events, ")")
                 for j in length(kids):-1:1
                     push!(events, kids[j])
@@ -560,31 +575,55 @@ function write_newick(tree::CompactTree; internal_labels::Bool=true)
 end
 
 """
-    write_newick(path, tree; internal_labels=true)
+    write_newick(path, tree; internal_labels=true, quote_underscores=false)
 
 Write a single Newick tree to `path`.
 """
-function write_newick(path::AbstractString, tree::CompactTree; internal_labels::Bool=true)
+function write_newick(path::AbstractString, tree::CompactTree; internal_labels::Bool=true,
+                      quote_underscores::Bool=false)
     open(path, "w") do io
-        write(io, write_newick(tree; internal_labels=internal_labels) * "\n")
+        write(io, write_newick(tree; internal_labels=internal_labels,
+                               quote_underscores=quote_underscores) * "\n")
     end
 end
 
 """
     write_nexus(trees) -> String
 
-Serialize one or more trees into a minimal NEXUS TREES block. Tip labels are
-written inline; a TAXA/TRANSLATE block is not emitted.
+Serialize one or more trees into a NEXUS file matching the layout of upstream
+DendroPy output: a `#NEXUS` header, a TAXA block with the authoritative label
+list, and a TREES block (`TREE 1 = [&R] ...`, one line per tree). A
+TRANSLATE block is not emitted — upstream does not write one either, so tip
+labels appear in full inside the tree strings.
+
+Labels are sorted (upstream uses its taxon-namespace registration order, an
+implementation detail); spellings are quoted exactly like the tree lines.
 """
 function write_nexus(trees::Union{CompactTree, AbstractVector{<:CompactTree}})
     list = trees isa CompactTree ? [trees] : trees
+    all_labels = String[]
+    for tree in list
+        append!(all_labels, tree.tip_labels)
+    end
+    labels = sort(unique(all_labels))
     io = IOBuffer()
     println(io, "#NEXUS")
-    println(io, "begin trees;")
-    for (k, tree) in enumerate(list)
-        println(io, "  tree tree_$k = [&R] ", write_newick(tree))
+    println(io)
+    println(io, "BEGIN TAXA;")
+    println(io, "    DIMENSIONS NTAX=", length(labels), ";")
+    println(io, "    TAXLABELS")
+    for label in labels
+        println(io, "        ", _newick_label(label))
     end
-    println(io, "end;")
+    println(io, "    ;")
+    println(io, "END;")
+    println(io)
+    println(io, "BEGIN TREES;")
+    for (k, tree) in enumerate(list)
+        println(io, "    TREE ", k, " = [&R] ", write_newick(tree))
+    end
+    println(io, "END;")
+    println(io)
     return String(take!(io))
 end
 

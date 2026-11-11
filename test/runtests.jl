@@ -64,9 +64,12 @@ end
     @test [t.ntips for t in ts] == [2, 2]
 
     t = parse_newick("((A:1,B:1):1,C:2);")
-    @test occursin("begin trees;", write_nexus(t))
-    @test occursin("tree tree_1", write_nexus(t))
-    @test occursin("tree tree_2", write_nexus(ts))
+    nx = write_nexus(t)
+    @test startswith(nx, "#NEXUS\n\nBEGIN TAXA;\n    DIMENSIONS NTAX=3;\n    TAXLABELS")
+    @test occursin("        A\n        B\n        C\n    ;\nEND;", nx)
+    @test occursin("BEGIN TREES;\n    TREE 1 = [&R] ((A:1.0,B:1.0):1.0,C:2.0);\nEND;\n", nx)
+    @test !occursin("TRANSLATE", nx)
+    @test occursin("TREE 1 = ", write_nexus(ts)) && occursin("TREE 2 = ", write_nexus(ts))
 end
 
 @testset "io: labels stay verbatim until cleaned" begin
@@ -185,8 +188,10 @@ end
         @test tree.ntips == 3
         @test "Felidae" in tree.node_labels
         @test "Panthera" in tree.node_labels
-        # ROOT must survive the parse/clean cycle verbatim.
-        @test write_newick(read_newick(nw); internal_labels=true) == nw
+        # ROOT must survive the parse/clean cycle verbatim; the taxonomy tree
+        # writer uses the stricter upstream quote() that also quotes underscores.
+        @test write_newick(read_newick(nw); internal_labels=true,
+                           quote_underscores=true) == nw
     end
 end
 
