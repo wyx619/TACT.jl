@@ -120,7 +120,7 @@ function get_ages(tree::CompactTree, node::Int32; include_root::Bool=false)
     for d in descendant_nodes(tree, node; include_self=true)
         tree.is_tip[Int(d)] || push!(ages, tree.age[Int(d)])
     end
-    include_root && !tree.is_tip[Int(node)] && push!(ages, tree.age[Int(node)])
+    include_root && push!(ages, tree.age[Int(node)])
     sort!(ages; rev=true)
     return ages
 end

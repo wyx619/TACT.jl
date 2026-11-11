@@ -1,5 +1,4 @@
 using Optim
-using BlackBoxOptim
 using Random
 
 """
@@ -134,14 +133,25 @@ function crown_capture_probability(n::Integer, k::Integer)
 end
 
 """
-    two_step_optim(func, x0, lower, upper) -> Vector{Float64}
+    two_step_optim(func, x0, lower, upper; restarts=8) -> Vector{Float64}
 
-Minimise `func` over a box, first with L-BFGS-B (`Optim.Fminbox(LBFGS())`) and,
-if that fails or returns a non-finite result, with differential evolution
-(`BlackBoxOptim.bboptimize`). Mirrors upstream `two_step_optim`, which falls
-back from `scipy.optimize.minimize` to `dual_annealing`.
+Minimise `func` over a box, first with L-BFGS-B (`Optim.Fminbox(LBFGS())`) from
+`x0` and, if that fails or returns a non-finite result, with a deterministic
+multi-start: Fminbox from `x0` plus `2 * restarts` grid points spread over the
+box, keeping the best finite minimiser.
+
+Mirrors upstream `two_step_optim`, which falls back from
+`scipy.optimize.minimize` to `dual_annealing`. The stochastic global search is
+reproduced as a deterministic multi-start (plan §1/§9: mechanism not bound to
+upstream) because BlackBoxOptim draws from the task-local global RNG, its
+`RngSeed` keyword is obsolete, and it offers no RNG injection point — a fallback
+through it would be neither reproducible for a fixed `(seed, replicate)` pair
+nor thread-safe, both of which are stage-5 acceptance criteria. The fallback is
+rare: `Fminbox` handles the smooth `lik_constant` surface from the
+Magallón-Sanderson start in essentially all real cases.
 """
-function two_step_optim(func, x0::Vector{Float64}, lower::Vector{Float64}, upper::Vector{Float64})
+function two_step_optim(func, x0::Vector{Float64}, lower::Vector{Float64},
+                        upper::Vector{Float64}; restarts::Int=8)
     try
         result = Optim.optimize(func, lower, upper, x0, Optim.Fminbox(Optim.LBFGS()))
         candidate = Float64.(Optim.minimizer(result))
@@ -149,11 +159,43 @@ function two_step_optim(func, x0::Vector{Float64}, lower::Vector{Float64}, upper
             return candidate
         end
     catch
-        # Fall through to the global optimiser.
+        # Fall through to the deterministic multi-start.
     end
-    ranges = [(lower[i], upper[i]) for i in eachindex(lower)]
-    result = BlackBoxOptim.bboptimize(func; SearchRange=ranges, MaxSteps=2000, TraceMode=:silent)
-    return Float64.(BlackBoxOptim.best_candidate(result))
+
+    # Deterministic starting points: the clipped x0 plus a forward and a
+    # backward sweep over the box, so the result never depends on global RNG
+    # state, thread scheduling, or call order. Points are padded slightly
+    # inside the box because Fminbox refuses boundary starts.
+    pad = max.(abs.(lower), abs.(upper)) .* 1e-12 .+ 1e-300
+    lo = lower .+ pad
+    hi = upper .- pad
+    starts = Vector{Vector{Float64}}()
+    push!(starts, collect(clamp.(x0, lo, hi)))
+    for k in 1:restarts
+        frac = k / (restarts + 1)
+        push!(starts, lo .+ frac .* (hi .- lo))
+        push!(starts, lo .+ (1 - frac) .* (hi .- lo))
+    end
+
+    best = nothing
+    best_val = Inf
+    for s in starts
+        try
+            result = Optim.optimize(func, lo, hi, s, Optim.Fminbox(Optim.LBFGS()))
+            candidate = Float64.(Optim.minimizer(result))
+            (Optim.converged(result) && all(isfinite, candidate)) || continue
+            value = func(candidate)
+            if isfinite(value) && value < best_val
+                best_val = value
+                best = candidate
+            end
+        catch
+            continue
+        end
+    end
+    best === nothing && throw(ArgumentError(
+        "two_step_optim: no start point converged to a finite minimum"))
+    return best
 end
 
 """

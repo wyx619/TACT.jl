@@ -542,3 +542,327 @@ end
         @test length(pl) == 3
     end
 end
+
+# ---------------------------------------------------------------------------
+# Stage 4: full report, check, config
+# ---------------------------------------------------------------------------
+
+# Upstream tests/test_report.py fixture: G1 is broken up by G2 d, G4 unsampled.
+const REPORT_TAXONOMY =
+    "(((G1_a,G1_b,G1_c)G1,(G2_d,G2_e)G2)F1,((G3_f,G3_g)G3,(G4_h,G4_i)G4)F2)O;"
+const REPORT_BACKBONE = "(((G1_a:3,G2_d:3):2,G1_b:5):5,(G3_f:4,G3_g:4):6);"
+
+@testset "report: fmt_species_list" begin
+    @test fmt_species_list(["a"]) == "a"
+    @test fmt_species_list(["a", "b"]) == "a and b"
+    @test fmt_species_list(["a", "b", "c"]) == "a, b and 1 other"
+    @test fmt_species_list(["a", "b", "c", "d"]) == "a, b and 2 others"
+    @test fmt_species_list(String[]) == ""
+end
+
+@testset "report: full summary matches upstream" begin
+    tax = read_newick(REPORT_TAXONOMY)
+    bb = read_newick(REPORT_BACKBONE)
+    rates = run_precalcs(tax, bb)
+    _, rep = make_replicate(bb, tax, rates, 0.8, 3)
+
+    @test rep.added == 4
+    rows = Dict(r[1] => r for r in rep.rows)
+    @test Set(keys(rows)) == Set(["G1_c", "G2_e", "G4_h", "G4_i"])
+    @test rows["G1_c"][2] == "G1" && rows["G1_c"][3] == "F1"
+    @test rows["G1_c"][4] == 1 && rows["G1_c"][6] == "G1"
+    @test rows["G1_c"][7] == 1 && rows["G1_c"][8] == "G2_d"
+    @test rows["G2_e"][2] == rows["G2_e"][3] == "G2"
+    @test rows["G2_e"][6] == ""
+    for s in ("G4_h", "G4_i")
+        @test rows[s][2] == rows[s][3] == "F2"
+        @test rows[s][5] == "G4" && rows[s][4] == 0
+    end
+
+    lines = split(report_summary(rep), '\n')
+    @test lines[1] ==
+          "Added 4 species; 1 (25%) were placed in a higher taxon because the lowest " *
+          "taxon with species in the backbone is not monophyletic there."
+    @test lines[2] == "Most affected:"
+    @test lines[3] == "  G1: 1 species placed in F1 (1 rank up; broken up by G2 d)"
+    @test lines[end] == "Placement of each added species: None"
+end
+
+@testset "report: summary edge cases" begin
+    tax = read_newick("((A_a,A_b)A,(B_c)B)F;")
+    bb_tips = ["A a", "B c"]
+
+    r1 = PlacementReport(tax, bb_tips)
+    placed!(r1, ["A b"], "A")
+    @test split(report_summary(r1), '\n')[1] ==
+          "Added 1 species, all to the lowest taxon with species in the backbone."
+
+    r2 = PlacementReport(tax, bb_tips)
+    @test split(report_summary(r2), '\n')[1] == "No species were added."
+
+    # Unlabelled ranks are not counted; intruders are restricted to backbone tips.
+    r3 = PlacementReport(read_newick("((((A_a,A_b)A,(B_c)B))F)O;"), ["A a", "B c"])
+    intr = taxon_not_monophyletic!(r3, "A", ["A a", "B c", "B e"], ["A a", "A b"])
+    @test intr == ["B c"]                       # B_e was not in the backbone
+    placed!(r3, ["A b"], "F")
+    @test r3.rows[1][4] == 1 && r3.rows[1][6] == "A"
+
+    @test_throws ArgumentError placed!(
+        PlacementReport(read_newick("((A_a,A_b)A,(B_c)B)F;"), ["A a", "B c"]),
+        ["A b"], "B")
+end
+
+@testset "report: most-affected truncation and replicate aggregation" begin
+    n = MAX_SUMMARY_TAXA + 2
+    genera = join(["(G$(i)_a,G$(i)_b)G$(i)" for i in 0:(n - 1)], ",")
+    tax = read_newick("($genera)F;")
+    tips = Set(["G$(i) a" for i in 0:(n - 1)])
+    r = PlacementReport(tax, tips)
+    for i in 0:(n - 1)
+        taxon_not_monophyletic!(r, "G$(i)", tips, ["G$(i) a", "G$(i) b"])
+        placed!(r, ["G$(i) b"], "F")
+    end
+    lines = split(report_summary(r), '\n')
+    @test startswith(lines[1], "Added $n species; $n (100%) were placed")
+    @test count(l -> startswith(l, "  G"), lines) == MAX_SUMMARY_TAXA
+    @test "  and 2 more taxa" in lines
+
+    # Aggregate two replicates: rows gain a replicate column, counts average.
+    agg = PlacementReport(tax, tips; replicates=true)
+    add_replicate!(agg, 1, Placements(r))
+    add_replicate!(agg, 2, Placements(r))
+    @test agg.trees == 2 && agg.added == 2r.added
+    @test length(agg.rows[1]) == length(PLACEMENT_FIELDS) + 1
+    @test agg.rows[1][1] == 1
+    mktempdir() do d
+        p = joinpath(d, "reps.csv")
+        write_placements(p, agg)
+        out = readlines(p)
+        @test out[1] == "replicate," * join(PLACEMENT_FIELDS, ",")
+        @test length(out) == 2n + 1
+    end
+    @test occursin("species to each of 2 trees", report_summary(agg))
+end
+
+@testset "check: 11-column CSV and warnings" begin
+    tax = read_newick(REPORT_TAXONOMY)
+    bb = read_newick(REPORT_BACKBONE)
+    rates = run_precalcs(tax, bb)
+    sim, _ = make_replicate(bb, tax, rates, 0.8, 11)
+    rows = check_results(sim, bb, tax)
+    @test length(rows) == 6                    # labelled internal ranks, seed excluded
+    @test all(length(r) == 11 for r in rows)
+    @test length(CHECK_FIELDS) == 11
+    @test all(isempty(r[11]) for r in rows)    # no warnings on a valid run
+
+    mktempdir() do d
+        p = joinpath(d, "check.csv")
+        check_results(sim, bb, tax; output=p)
+        out = readlines(p)
+        @test out[1] == join(CHECK_FIELDS, ",")
+        @test length(out) == length(rows) + 1
+        @test occursin("True", out[2]) || occursin("False", out[2])
+    end
+end
+
+@testset "check: count_newick_trees ignores quotes and comments" begin
+    @test count_newick_trees("(A,B);") == 1
+    @test count_newick_trees("(A,B);\n(C,D);\n") == 2
+    @test count_newick_trees("('A;B':1,'C''D':1);") == 1
+    @test count_newick_trees("[&R] (A,B); [comment;] (C,D);") == 2
+end
+
+@testset "check: path wrapper reads first simulated tree" begin
+    mktempdir() do d
+        tp = joinpath(d, "tax.tre"); write(tp, REPORT_TAXONOMY)
+        bp = joinpath(d, "bb.tre"); write(bp, REPORT_BACKBONE)
+        tax = read_newick(REPORT_TAXONOMY); bb = read_newick(REPORT_BACKBONE)
+        rates = run_precalcs(tax, bb)
+        sim, _ = make_replicate(bb, tax, rates, 0.8, 5)
+        sp = joinpath(d, "sim.tre")
+        write(sp, write_newick(sim; internal_labels=false) * "\n" *
+                  write_newick(sim; internal_labels=false) * "\n")
+        @test count_newick_trees(String(read(sp))) == 2
+        rows = check_results(sp, bp, tp)
+        @test length(rows) == 6
+    end
+end
+
+@testset "config: parsing and validation" begin
+    cfg = Dict{String, Any}("tact" => Any[
+        Dict{String, Any}("name" => "AB", "missing" => 3,
+                          "include" => Any[Dict{String, Any}("mrca" => ["A_a", "A_b"])]),
+        Dict{String, Any}("name" => "CD", "missing" => 5,
+                          "include" => Any[Dict{String, Any}("mrca" => ["C_a", "C_b"])],
+                          "exclude" => Any[Dict{String, Any}("mrca" => ["D_a"], "stem" => true)],
+                          "preserve_generic_monophyly" => true),
+    ])
+    items = parse_config(cfg)
+    @test length(items) == 2
+    @test items[1].name == "AB" && items[1].missing == 3
+    @test items[1].include[1].mrca == ["A a", "A b"]
+    @test items[2].exclude[1].mrca == ["D a"] && items[2].exclude[1].stem
+    @test items[2].preserve_generic_monophyly
+    @test occursin("include=1", sprint(show, items[1]))
+
+    @test_throws ArgumentError TactItem("X", 2, Any[], Any[])
+    @test_throws ArgumentError TactItem(
+        "X", 2, Any[TactConstraint(["A"])], Any[])   # singleton needs stem=true
+    @test_nowarn TactItem("X", 2, Any[TactConstraint(["A"], true)], Any[])
+
+    mktempdir() do d
+        p = joinpath(d, "conf.toml")
+        write(p, """
+        [[tact]]
+        name = "A"
+        missing = 4
+        [[tact.include]]
+        mrca = ["A", "B"]
+        """)
+        @test length(read_config(p)) == 1
+    end
+end
+
+@testset "config: lone singleton placement" begin
+    backbone = read_newick("((A:1,B:1):1,C:2);")
+    item = TactItem("A", 10, Any[TactConstraint(["A"], true)], Any[])
+    trees = run_config(backbone, [item]; replicates=1, seed=5)
+    tree = trees[1]
+    newtips = [t for t in tree.tip_labels if occursin("tact", t)]
+    @test length(newtips) == 10
+    @test sort(newtips) == sort(["A tact $i" for i in 0:9])
+    @test tree.ntips == 13
+    @test is_binary(tree, tree.root)
+    @test check_ultrametric(tree) === tree
+    ids = Int32[tip_id(tree, "A"); [tip_id(tree, t) for t in newtips]]
+    @test Set(get_tip_labels(tree, mrca(tree, ids))) == Set(["A"; newtips])
+    @test backbone.ntips == 3                  # input untouched
+
+    # Deterministic in the seed.
+    t2 = run_config(backbone, [item]; replicates=1, seed=5)[1]
+    @test write_newick(tree) == write_newick(t2)
+end
+
+@testset "config: multi-item replicates and forest output" begin
+    backbone = read_newick("(((A:1,B:1):1,(C:1,D:1):1):2,(E:2,F:2):2);")
+    items = [
+        TactItem("AB", 3, Any[TactConstraint(["A", "B"])], Any[]),
+        TactItem("EF", 2, Any[TactConstraint(["E", "F"])], Any[]),
+    ]
+    trees = run_config(backbone, items; replicates=3, seed=17)
+    @test length(trees) == 3
+    @test all(t -> t.ntips == 11, trees)
+    @test all(t -> is_binary(t, t.root), trees)
+    @test all(t -> check_ultrametric(t) === t, trees)
+    mktempdir() do d
+        p = joinpath(d, "forest.tre")
+        write_forest(p, trees)
+        @test length(readlines(p)) == 3
+        @test count_newick_trees(String(read(p))) == 3
+    end
+end
+
+# ---------------------------------------------------------------------------
+# Stage 5: seed derivation and multi-replicate threading
+# ---------------------------------------------------------------------------
+
+@testset "stage 5: replicate_seed" begin
+    @test replicate_seed(42, 0) == replicate_seed(42, 0)
+    @test replicate_seed(42, 0) isa UInt32
+    seeds = [replicate_seed(42, i) for i in 0:99]
+    @test length(unique(seeds)) == 100
+    @test replicate_seed(43, 0) != replicate_seed(42, 0)
+    @test replicate_seed(42, 5) != replicate_seed(43, 5)
+end
+
+@testset "stage 5: two_step_optim determinism" begin
+    f(x) = (x[1] - 0.5)^2 + (x[2] - 0.3)^2
+    a = two_step_optim(f, [0.1, 0.1], [0.0, 0.0], [1.0, 1.0])
+    b = two_step_optim(f, [0.1, 0.1], [0.0, 0.0], [1.0, 1.0])
+    @test a == b
+    @test isapprox(a[1], 0.5; atol=1e-3) && isapprox(a[2], 0.3; atol=1e-3)
+
+    # Force the fallback: the objective explodes on the primary start point.
+    g(x) = (x[1] == 0.1 && x[2] == 0.1) ? error("boom") : f(x)
+    c1 = two_step_optim(g, [0.1, 0.1], [0.0, 0.0], [1.0, 1.0])
+    c2 = two_step_optim(g, [0.1, 0.1], [0.0, 0.0], [1.0, 1.0])
+    @test c1 == c2
+    @test isapprox(c1[1], 0.5; atol=1e-3) && isapprox(c1[2], 0.3; atol=1e-3)
+end
+
+@testset "stage 5: make_replicates consistency" begin
+    tax = read_newick(SMALL_TAXONOMY)
+    bb = read_newick(SMALL_BACKBONE)
+    rates = run_precalcs(tax, bb)
+
+    tp, rp = make_replicates(bb, tax, rates, 0.8, 42, 3; cores=2)
+    ts, rs = make_replicates(bb, tax, rates, 0.8, 42, 3; cores=1)
+    @test all(write_newick(tp[i]) == write_newick(ts[i]) for i in 1:3)
+    @test all(r.added == 4 for r in rp)
+    @test bb.ntips == 4                          # backbone untouched
+
+    # Each replicate equals a direct make_replicate with the derived seed.
+    for i in 1:3
+        t1, r1 = make_replicate(bb, tax, rates, 0.8, replicate_seed(42, i - 1))
+        @test write_newick(tp[i]) == write_newick(t1)
+        @test rp[i].added == r1.added
+    end
+
+    # Same seed, same trees; different seed, different trees.
+    td, _ = make_replicates(bb, tax, rates, 0.8, 7, 1)
+    @test write_newick(tp[1]) != write_newick(td[1])
+
+    # Replicate aggregation over a report with the replicate column.
+    agg = PlacementReport(tax, bb.tip_labels; replicates=true)
+    add_replicate!(agg, 1, Placements(rp[1]))
+    add_replicate!(agg, 2, Placements(rp[2]))
+    @test agg.trees == 2 && agg.added == 8
+    @test occursin("to each of 2 trees", report_summary(agg))
+end
+
+@testset "stage 5: run_config seed derivation" begin
+    backbone = read_newick("((A:1,B:1):1,C:2);")
+    items = [TactItem("A", 4, Any[TactConstraint(["A"], true)], Any[])]
+    p2 = run_config(backbone, items; replicates=2, seed=42, cores=2)
+    s2 = run_config(backbone, items; replicates=2, seed=42, cores=1)
+    @test all(write_newick(p2[i]) == write_newick(s2[i]) for i in 1:2)
+    @test all(t -> t.ntips == 7, p2)
+    direct = do_replicate(backbone, items; seed=replicate_seed(42, 1))
+    @test write_newick(p2[2]) == write_newick(direct)
+end
+
+# Carangaria golden-data baseline. The fixture lives in the upstream clone
+# (plan §8); the testset is skipped cleanly when it is not present so the
+# suite stays self-contained on other machines.
+const CARANGARIA_DIR = "E:/home/tact/examples"
+if isfile(joinpath(CARANGARIA_DIR, "Carangaria.csv")) &&
+   isfile(joinpath(CARANGARIA_DIR, "Carangaria.tre"))
+    @testset "carangaria baseline (stage 5 golden data)" begin
+        tax = validate_taxonomy_tree(joinpath(CARANGARIA_DIR, "Carangaria.csv"))
+        bb = read_newick(String(read(joinpath(CARANGARIA_DIR, "Carangaria.tre"))))
+        validate_backbone(bb, tax)
+        rates = run_precalcs(tax, bb)
+        @test length(rates) == 227
+
+        trees, reports = make_replicates(bb, tax, rates, 0.8, 42, 2; cores=2)
+        @test all(t -> t.ntips == 1057, trees)
+        @test all(r.added == 642 for r in reports)
+        @test all(t -> is_binary(t, t.root), trees)
+        @test all(t -> check_ultrametric(t) === t, trees)
+
+        # Thread/schedule independence: cores=2 must equal cores=1 exactly.
+        trees1, _ = make_replicates(bb, tax, rates, 0.8, 42, 2; cores=1)
+        @test all(write_newick(trees[i]) == write_newick(trees1[i]) for i in 1:2)
+
+        # Our own consistency check on the completed tree: no warnings.
+        rows = check_results(trees[1], bb, tax)
+        @test length(rows) == 227
+        @test all(isempty(r[11]) for r in rows)
+
+        # Multi-replicate placements CSV carries the replicate column.
+        agg = PlacementReport(tax, bb.tip_labels; replicates=true)
+        add_replicate!(agg, 1, Placements(reports[1]))
+        add_replicate!(agg, 2, Placements(reports[2]))
+        @test agg.added == 2 * 642 && agg.trees == 2
+    end
+end

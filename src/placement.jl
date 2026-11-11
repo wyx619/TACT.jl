@@ -1,4 +1,5 @@
 using Random
+using LinearAlgebra
 
 # ---------------------------------------------------------------------------
 # Rate table
@@ -49,15 +50,20 @@ function record!(r::Rates, taxon::AbstractString, rate::Rate)
 end
 
 """
-    get_birth_death_rates(tree, node, sampfrac; yule=false) -> (birth, death)
+    get_birth_death_rates(tree, node, sampfrac; yule=false, include_root=false)
+        -> (birth, death)
 
 Maximum-likelihood birth/death rates for the clade rooted at `node`, using its
 internal branching times (upstream `get_birth_death_rates`). A Yule pure-birth
-model forces the death rate to zero.
+model forces the death rate to zero. `include_root=true` appends `node`'s own
+age to the vector, which upstream uses when the clade is a singleton.
+
+The `check` and `config` commands always pass `include_root=true`; the main
+`run_precalcs` path uses the default.
 """
 function get_birth_death_rates(tree::CompactTree, node::Int32, sampfrac::Float64;
-                               yule::Bool=false)
-    ages = get_ages(tree, node)
+                               yule::Bool=false, include_root::Bool=false)
+    ages = get_ages(tree, node; include_root=include_root)
     isempty(ages) && throw(ArgumentError(
         "get_birth_death_rates: clade has no internal branching times"))
     return yule ? optim_yule(ages, sampfrac) : optim_bd(ages, sampfrac)
@@ -439,198 +445,9 @@ function ladderize!(tree::CompactTree; ascending::Bool=true)
     return tree
 end
 
-# ---------------------------------------------------------------------------
-# Lightweight placement report and CSV output
-# ---------------------------------------------------------------------------
-
-"""Columns of `.placements.csv`, identical to upstream `report.FIELDS`."""
-const PLACEMENT_FIELDS = ("species", "expected_taxon", "placed_taxon", "ranks_up",
-                          "new_clade", "skipped_taxa", "n_intruders", "intruders")
-"""Maximum number of intruder names written per row."""
-const MAX_INTRUDERS = 5
-
-"""
-    PlacementReport
-
-In-memory record of where each added species was placed. The full reporting
-layer (replicate aggregation, warnings, summaries) belongs to stage 4; this
-stage keeps just the row buffer and the taxonomy index needed to compute each
-species' expected rank.
-"""
-mutable struct PlacementReport
-    backbone_tips::Set{String}
-    rows::Vector{Vector{Any}}
-    added::Int
-    not_monophyletic::Dict{String, Vector{String}}
-    fallbacks::Dict{String, Vector{Any}}
-    expected::Dict{String, String}
-    parents::Dict{String, Union{String, Nothing}}
-end
-
-"""
-    PlacementReport(taxonomy, backbone_tips) -> PlacementReport
-
-Index the taxonomy to find, for each species missing from the backbone, the
-lowest labelled rank containing it that also has sampled species.
-"""
-function PlacementReport(taxonomy::CompactTree, backbone_tips)
-    r = PlacementReport(Set(String.(backbone_tips)), Vector{Vector{Any}}(), 0,
-                        Dict{String, Vector{String}}(), Dict{String, Vector{Any}}(),
-                        Dict{String, String}(), Dict{String, Union{String, Nothing}}())
-    _index_taxonomy!(r, taxonomy)
-    return r
-end
-
-"""
-    _index_taxonomy!(report, taxonomy)
-
-Populate the expected-rank and labelled-parent maps used by `placed!`.
-"""
-function _index_taxonomy!(r::PlacementReport, taxonomy::CompactTree)
-    sampled = Dict{Int32, Bool}()
-    for node in taxonomy.postorder
-        if taxonomy.is_tip[Int(node)]
-            sampled[node] = taxonomy.node_labels[Int(node)] in r.backbone_tips
-        else
-            sampled[node] = any(sampled[c] for c in taxonomy.children[Int(node)])
-        end
-    end
-    for node in 1:taxonomy.nnodes
-        taxonomy.is_tip[node] && continue
-        lab = taxonomy.node_labels[node]
-        isempty(lab) && continue
-        p = taxonomy.parent_of_node[node]
-        while p != 0 && isempty(taxonomy.node_labels[Int(p)])
-            p = taxonomy.parent_of_node[Int(p)]
-        end
-        r.parents[lab] = p == 0 ? nothing : taxonomy.node_labels[Int(p)]
-    end
-    for leaf in taxonomy.tip_ids
-        get(sampled, leaf, false) && continue
-        p = taxonomy.parent_of_node[Int(leaf)]
-        while p != 0 &&
-              !( !isempty(taxonomy.node_labels[Int(p)]) && get(sampled, p, false) )
-            p = taxonomy.parent_of_node[Int(p)]
-        end
-        if p != 0
-            r.expected[taxonomy.node_labels[Int(leaf)]] = taxonomy.node_labels[Int(p)]
-        end
-    end
-    return r
-end
-
-"""
-    taxon_not_monophyletic!(report, taxon, mrca_tips, species) -> Vector{String}
-
-Record a rank that was skipped because it is not monophyletic, and return the
-sorted backbone tips below its MRCA that do not belong to it.
-"""
-function taxon_not_monophyletic!(r::PlacementReport, taxon::AbstractString,
-                                 mrca_tips, species)
-    intruders = sort(collect(setdiff(Set(String.(mrca_tips)) ∩ r.backbone_tips,
-                                      Set(String.(species)))))
-    r.not_monophyletic[String(taxon)] = intruders
-    return intruders
-end
-
-"""
-    placed!(report, species, taxon; new_clade=nothing) -> PlacementReport
-
-Record species just added to `taxon`. Each row lists the expected rank, how
-many ranks up the species actually landed, and any ranks skipped because they
-were not monophyletic.
-"""
-function placed!(r::PlacementReport, species, taxon; new_clade=nothing)
-    target = String(taxon)
-    for name in sort(String.(species))
-        expected = get(r.expected, name, target)
-        skipped = String[]
-        ranks_up = 0
-        current::Union{String, Nothing} = expected
-        while current != target
-            current === nothing && throw(ArgumentError(
-                "$name was placed in $target, which does not contain its expected taxon $expected"))
-            haskey(r.not_monophyletic, current) && push!(skipped, current)
-            current = get(r.parents, current, nothing)
-            ranks_up += 1
-        end
-        intruders = isempty(skipped) ? String[] : get(r.not_monophyletic, expected, String[])
-        row = Any[
-            written_name(name),
-            written_name(expected),
-            written_name(target),
-            ranks_up,
-            written_name(new_clade === nothing ? "" : String(new_clade)),
-            join(written_name.(skipped), ";"),
-            length(intruders),
-            join(written_name.(intruders[1:min(length(intruders), MAX_INTRUDERS)]), ";"),
-        ]
-        push!(r.rows, row)
-        r.added += 1
-        if !isempty(skipped)
-            entry = get!(r.fallbacks, expected, Any[0, target, ranks_up])
-            entry[1] += 1
-        end
-    end
-    return r
-end
-
-"""Escape one CSV field, quoting it when it contains a delimiter or quote."""
-function _csv_field(x)
-    s = string(x)
-    return occursin(r"[,\"\r\n]", s) ? "\"" * replace(s, "\"" => "\"\"") * "\"" : s
-end
-
-function _write_csv(path::AbstractString, header, rows)
-    open(path, "w") do io
-        println(io, join(header, ","))
-        for row in rows
-            println(io, join((_csv_field(x) for x in row), ","))
-        end
-    end
-    return path
-end
-
-"""
-    write_rates(path, rates) -> String
-
-Write `.rates.csv` in taxonomy preorder with the upstream column order
-`taxon,birth,death,ccp,source`.
-"""
-function write_rates(path::AbstractString, rates::Rates)
-    rows = Vector{Vector{Any}}()
-    for taxon in rates.order
-        rt = rates[taxon]
-        push!(rows, Any[written_name(taxon), rt.birth, rt.death, rt.ccp, rt.source])
-    end
-    return _write_csv(path, ("taxon", "birth", "death", "ccp", "source"), rows)
-end
-
-"""
-    write_placements(path, report) -> String
-
-Write the accumulated placement rows to `.placements.csv`.
-"""
-function write_placements(path::AbstractString, r::PlacementReport)
-    return _write_csv(path, PLACEMENT_FIELDS, r.rows)
-end
-
-"""
-    report_summary(report) -> String
-
-One-line summary of how many species were added and how many were placed in a
-higher rank than expected.
-"""
-function report_summary(r::PlacementReport)
-    r.added == 0 && return "No species were added."
-    n_fallback = isempty(r.fallbacks) ? 0 : sum(e[1] for e in values(r.fallbacks))
-    if n_fallback == 0
-        return "Added $(r.added) species, all to the lowest taxon with species in the backbone."
-    end
-    pct = round(Int, 100 * n_fallback / r.added)
-    return "Added $(r.added) species; $n_fallback ($pct%) were placed in a higher taxon " *
-           "because the lowest taxon with species in the backbone is not monophyletic there."
-end
+# The full reporting layer (PlacementReport, replicate aggregation, CSV
+# writers, summaries and warnings) lives in report.jl, included before this
+# file so that add_missing_taxa can accept a PlacementReport.
 
 # ---------------------------------------------------------------------------
 # Main placement loop
@@ -786,13 +603,13 @@ function add_missing_taxa(tree::CompactTree, taxonomy::CompactTree, rates::Rates
 end
 
 """
-    make_replicate(backbone, taxonomy, rates, min_ccp, seed; min_ccp=0.8)
+    make_replicate(backbone, taxonomy, rates, min_ccp, seed)
         -> (CompactTree, PlacementReport)
 
 Produce one completed tree from a `deepcopy` of `backbone`, using an RNG seeded
 by `seed` so the result depends only on its arguments. The backbone is not
-modified. Parallelism and per-replicate seed derivation are deferred to
-stage 5 (`Base.Threads`); `cores` is deliberately not an argument here.
+modified. For several trees use `make_replicates`, which derives an independent
+seed per replicate.
 """
 function make_replicate(backbone::CompactTree, taxonomy::CompactTree, rates::Rates,
                         min_ccp::Float64, seed::Integer)
@@ -803,4 +620,67 @@ function make_replicate(backbone::CompactTree, taxonomy::CompactTree, rates::Rat
     add_missing_taxa(tree, taxonomy, rates, min_ccp, report; rng=rng)
     ladderize!(tree)
     return tree, report
+end
+
+"""
+    replicate_seed(seed, i) -> UInt32
+
+Deterministic seed for replicate `i` (0-based) derived from `(seed, i)` by
+splitmix64 mixing: a golden-ratio increment separates the streams and the
+standard finalizer spreads the bits. This deliberately does **not** reproduce
+NumPy's `SeedSequence` (plan §6.2/§9): the behavioural requirement is only that
+each replicate receives an independent, reproducible seed that depends solely on
+`(seed, i)`, not on call order, thread count or scheduling.
+"""
+function replicate_seed(seed::Integer, i::Integer)
+    x = (reinterpret(UInt64, Int64(seed)) ⊻ 0x9e3779b97f4a7c15) +
+        reinterpret(UInt64, Int64(i)) * 0x9e3779b97f4a7c15
+    z = x
+    z = (z ⊻ (z >> 30)) * 0xbf58476d1ce4e5b9
+    z = (z ⊻ (z >> 27)) * 0x94d049bb133111eb
+    z = z ⊻ (z >> 31)
+    return UInt32(z & 0xffffffff)
+end
+
+"""
+    make_replicates(backbone, taxonomy, rates, min_ccp, seed, replicates;
+                    cores=Threads.nthreads())
+        -> (Vector{CompactTree}, Vector{PlacementReport})
+
+Produce `replicates` completed trees, in replicate order (upstream
+`make_replicates`). Replicate `i` (0-based) is seeded with
+`replicate_seed(seed, i)`, so the trees depend only on `(seed, i)` — never on
+`cores`, the number of Julia threads, or scheduling; results are written into
+preallocated vectors in submission order.
+
+With `cores > 1` and several Julia threads available (`julia -t N`), replicates
+run on `Threads.@threads :static`; the parallel section forces
+`BLAS.set_num_threads(1)` to avoid nested parallelism and restores the previous
+setting afterwards (plan §6.5/§6.6). `cores` is an upper bound only — the actual
+thread count is decided by how Julia was started.
+"""
+function make_replicates(backbone::CompactTree, taxonomy::CompactTree, rates::Rates,
+                         min_ccp::Float64, seed::Integer, replicates::Integer;
+                         cores::Integer=Threads.nthreads())
+    replicates >= 1 || throw(ArgumentError("replicates must be >= 1"))
+    trees = Vector{CompactTree}(undef, replicates)
+    reports = Vector{PlacementReport}(undef, replicates)
+    work = i -> make_replicate(backbone, taxonomy, rates, min_ccp,
+                               replicate_seed(seed, i - 1))
+    if cores <= 1 || Threads.nthreads() == 1
+        for i in 1:replicates
+            trees[i], reports[i] = work(i)
+        end
+    else
+        prev = BLAS.get_num_threads()
+        BLAS.set_num_threads(1)
+        try
+            Threads.@threads :static for i in 1:replicates
+                trees[i], reports[i] = work(i)
+            end
+        finally
+            BLAS.set_num_threads(prev)
+        end
+    end
+    return trees, reports
 end
