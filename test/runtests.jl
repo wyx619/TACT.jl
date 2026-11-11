@@ -1,5 +1,6 @@
 using Test
 using Random
+using LinearAlgebra
 using NewickTree
 using tact
 
@@ -793,6 +794,58 @@ end
     c2 = two_step_optim(g, [0.1, 0.1], [0.0, 0.0], [1.0, 1.0])
     @test c1 == c2
     @test isapprox(c1[1], 0.5; atol=1e-3) && isapprox(c1[2], 0.3; atol=1e-3)
+
+    # Boundary starts and clipped fallback starts must remain strictly inside
+    # the original box, without triggering Optim's boundary warning.
+    for x0 in ([0.0, 0.3], [1.0, 0.3], [-1.0, 0.3], [2.0, 0.3])
+        result = @test_logs min_level=Base.CoreLogging.Warn two_step_optim(
+            f, x0, [0.0, 0.0], [1.0, 1.0])
+        @test isapprox(result[1], 0.5; atol=1e-3)
+        @test isapprox(result[2], 0.3; atol=1e-3)
+    end
+end
+
+@testset "bounded replicate scheduler" begin
+    for cores in (1, 2, 4)
+        guard = ReentrantLock()
+        active = Ref(0)
+        peak = Ref(0)
+        seen = zeros(Int, 12)
+        blas_threads = BLAS.get_num_threads()
+        tact._run_replicates!(12, cores) do i
+            lock(guard) do
+                active[] += 1
+                peak[] = max(peak[], active[])
+            end
+            try
+                sleep(0.01) # Allow other workers to overlap, including on one thread.
+                seen[i] += 1
+            finally
+                lock(guard) do
+                    active[] -= 1
+                end
+            end
+        end
+        @test all(==(1), seen)
+        @test peak[] <= min(cores, Threads.nthreads(), length(seen))
+        @test peak[] >= 1
+        @test active[] == 0
+        @test BLAS.get_num_threads() == blas_threads
+    end
+    @test_throws ArgumentError tact._run_replicates!(identity, 0, 1)
+    @test_throws ArgumentError tact._run_replicates!(identity, 1, 0)
+    @test_throws Exception tact._run_replicates!(4, 2) do i
+        i == 2 && error("worker failed")
+    end
+    # The scheduler must also work from a spawned task (unlike @threads :static).
+    nested = Threads.@spawn begin
+        seen = zeros(Int, 4)
+        tact._run_replicates!(4, 2) do i
+            seen[i] = i
+        end
+        seen
+    end
+    @test fetch(nested) == collect(1:4)
 end
 
 @testset "stage 5: make_replicates consistency" begin
@@ -805,6 +858,7 @@ end
     @test all(write_newick(tp[i]) == write_newick(ts[i]) for i in 1:3)
     @test all(r.added == 4 for r in rp)
     @test bb.ntips == 4                          # backbone untouched
+    @test_throws ArgumentError make_replicates(bb, tax, rates, 0.8, 42, 3; cores=0)
 
     # Each replicate equals a direct make_replicate with the derived seed.
     for i in 1:3
@@ -830,6 +884,8 @@ end
     items = [TactItem("A", 4, Any[TactConstraint(["A"], true)], Any[])]
     p2 = run_config(backbone, items; replicates=2, seed=42, cores=2)
     s2 = run_config(backbone, items; replicates=2, seed=42, cores=1)
+    @test_throws ArgumentError run_config(backbone, items; replicates=0)
+    @test_throws ArgumentError run_config(backbone, items; cores=0)
     @test all(write_newick(p2[i]) == write_newick(s2[i]) for i in 1:2)
     @test all(t -> t.ntips == 7, p2)
     direct = do_replicate(backbone, items; seed=replicate_seed(42, 1))

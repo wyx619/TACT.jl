@@ -8,8 +8,7 @@ using Random
 # A `[[tact]]` table describes one group of unsampled species: a name, how many
 # to add, and positive/negative MRCA constraints. `do_tact!` locks the clade,
 # selectively unlocks the included edges, estimates rates, simulates branching
-# times and grafts the new species. Replicate parallelism and per-replicate
-# seed derivation are deferred to stage 5 (`Base.Threads`).
+# times and grafts the new species. Replicates use the shared bounded scheduler.
 
 """
     TactConstraint
@@ -255,15 +254,16 @@ ordered by MRCA age first. Replicate `i` (0-based) is seeded with
 `replicate_seed(seed, i)`, so with a `seed` the trees depend only on
 `(seed, i)` — never on `cores`, the number of Julia threads, or scheduling.
 
-With `cores > 1`, a `seed` and several Julia threads available, replicates run
-on `Threads.@threads :static` with `BLAS.set_num_threads(1)` inside the
-parallel section (plan §6.5/§6.6). Without a `seed` the replicates share `rng`
-sequentially, which is deterministic but not parallel-safe, so those always run
-one at a time.
+With a seed, at most `min(cores, Threads.nthreads(), replicates)` replicates
+run concurrently. Without a seed, replicates use `rng` sequentially. The
+process-wide BLAS thread setting is not changed; applications may configure it
+to avoid nested parallelism.
 """
 function run_config(backbone::CompactTree, config; replicates::Integer=1,
                     seed=nothing, rng::AbstractRNG=Random.default_rng(),
                     cores::Integer=Threads.nthreads())
+    replicates >= 1 || throw(ArgumentError("replicates must be >= 1"))
+    cores >= 1 || throw(ArgumentError("cores must be >= 1"))
     items::Vector{TactItem} = if config isa AbstractString
         read_config(config)
     elseif config isa AbstractDict
@@ -279,20 +279,8 @@ function run_config(backbone::CompactTree, config; replicates::Integer=1,
         rep_seed = seed === nothing ? nothing : replicate_seed(seed, i - 1)
         do_replicate(backbone, items; seed=rep_seed, rng=rng)
     end
-    if cores <= 1 || Threads.nthreads() == 1 || seed === nothing
-        for i in 1:replicates
-            trees[i] = work(i)
-        end
-    else
-        prev = BLAS.get_num_threads()
-        BLAS.set_num_threads(1)
-        try
-            Threads.@threads :static for i in 1:replicates
-                trees[i] = work(i)
-            end
-        finally
-            BLAS.set_num_threads(prev)
-        end
+    _run_replicates!(replicates, seed === nothing ? 1 : cores) do i
+        trees[i] = work(i)
     end
     return trees
 end

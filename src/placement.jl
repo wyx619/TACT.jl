@@ -1,5 +1,4 @@
 using Random
-using LinearAlgebra
 
 # ---------------------------------------------------------------------------
 # Rate table
@@ -642,6 +641,31 @@ function replicate_seed(seed::Integer, i::Integer)
     return UInt32(z & 0xffffffff)
 end
 
+# Each worker claims one index at a time. No producer task or bounded channel
+# is needed, so an exception in a worker cannot strand a blocked producer.
+function _run_replicates!(work, replicates::Integer, cores::Integer)
+    replicates >= 1 || throw(ArgumentError("replicates must be >= 1"))
+    cores >= 1 || throw(ArgumentError("cores must be >= 1"))
+    nworkers = min(cores, Threads.nthreads(), replicates)
+    if nworkers == 1
+        for i in 1:replicates
+            work(i)
+        end
+    else
+        next_index = Threads.Atomic{Int}(1)
+        @sync for _ in 1:nworkers
+            Threads.@spawn begin
+                while true
+                    i = Threads.atomic_add!(next_index, 1)
+                    i > replicates && break
+                    work(i)
+                end
+            end
+        end
+    end
+    return nothing
+end
+
 """
     make_replicates(backbone, taxonomy, rates, min_ccp, seed, replicates;
                     cores=Threads.nthreads())
@@ -653,34 +677,22 @@ Produce `replicates` completed trees, in replicate order (upstream
 `cores`, the number of Julia threads, or scheduling; results are written into
 preallocated vectors in submission order.
 
-With `cores > 1` and several Julia threads available (`julia -t N`), replicates
-run on `Threads.@threads :static`; the parallel section forces
-`BLAS.set_num_threads(1)` to avoid nested parallelism and restores the previous
-setting afterwards (plan §6.5/§6.6). `cores` is an upper bound only — the actual
-thread count is decided by how Julia was started.
+At most `min(cores, Threads.nthreads(), replicates)` replicates run concurrently.
+Julia's thread pool is shared with other tasks; this does not reserve cores.
+The process-wide BLAS thread setting is not changed. Applications can set it
+to one when appropriate to avoid nested parallelism.
 """
 function make_replicates(backbone::CompactTree, taxonomy::CompactTree, rates::Rates,
                          min_ccp::Float64, seed::Integer, replicates::Integer;
                          cores::Integer=Threads.nthreads())
     replicates >= 1 || throw(ArgumentError("replicates must be >= 1"))
+    cores >= 1 || throw(ArgumentError("cores must be >= 1"))
     trees = Vector{CompactTree}(undef, replicates)
     reports = Vector{PlacementReport}(undef, replicates)
     work = i -> make_replicate(backbone, taxonomy, rates, min_ccp,
                                replicate_seed(seed, i - 1))
-    if cores <= 1 || Threads.nthreads() == 1
-        for i in 1:replicates
-            trees[i], reports[i] = work(i)
-        end
-    else
-        prev = BLAS.get_num_threads()
-        BLAS.set_num_threads(1)
-        try
-            Threads.@threads :static for i in 1:replicates
-                trees[i], reports[i] = work(i)
-            end
-        finally
-            BLAS.set_num_threads(prev)
-        end
+    _run_replicates!(replicates, cores) do i
+        trees[i], reports[i] = work(i)
     end
     return trees, reports
 end

@@ -152,8 +152,18 @@ Magallón-Sanderson start in essentially all real cases.
 """
 function two_step_optim(func, x0::Vector{Float64}, lower::Vector{Float64},
                         upper::Vector{Float64}; restarts::Int=8)
+    # Keep the original optimization box. Only starting points are padded:
+    # Fminbox's log barrier requires a strictly interior initial position.
+    pad = max.(abs.(lower), abs.(upper)) .* 1e-12 .+ 1e-300
+    lo = lower .+ pad
+    hi = upper .- pad
+    primary = copy(x0)
+    for i in eachindex(primary)
+        primary[i] == lower[i] && (primary[i] = lo[i])
+        primary[i] == upper[i] && (primary[i] = hi[i])
+    end
     try
-        result = Optim.optimize(func, lower, upper, x0, Optim.Fminbox(Optim.LBFGS()))
+        result = Optim.optimize(func, lower, upper, primary, Optim.Fminbox(Optim.LBFGS()))
         candidate = Float64.(Optim.minimizer(result))
         if Optim.converged(result) && all(isfinite, candidate) && isfinite(func(candidate))
             return candidate
@@ -166,9 +176,6 @@ function two_step_optim(func, x0::Vector{Float64}, lower::Vector{Float64},
     # backward sweep over the box, so the result never depends on global RNG
     # state, thread scheduling, or call order. Points are padded slightly
     # inside the box because Fminbox refuses boundary starts.
-    pad = max.(abs.(lower), abs.(upper)) .* 1e-12 .+ 1e-300
-    lo = lower .+ pad
-    hi = upper .- pad
     starts = Vector{Vector{Float64}}()
     push!(starts, collect(clamp.(x0, lo, hi)))
     for k in 1:restarts
@@ -181,7 +188,7 @@ function two_step_optim(func, x0::Vector{Float64}, lower::Vector{Float64},
     best_val = Inf
     for s in starts
         try
-            result = Optim.optimize(func, lo, hi, s, Optim.Fminbox(Optim.LBFGS()))
+            result = Optim.optimize(func, lower, upper, s, Optim.Fminbox(Optim.LBFGS()))
             candidate = Float64.(Optim.minimizer(result))
             (Optim.converged(result) && all(isfinite, candidate)) || continue
             value = func(candidate)
