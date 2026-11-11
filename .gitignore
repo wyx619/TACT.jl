@@ -16,3 +16,6 @@ coverage/
 *~
 .DS_Store
 Thumbs.db
+
+# Project notes
+/plan.md

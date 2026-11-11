@@ -4,7 +4,29 @@ authors = ["FFishCar <wth0322@hotmail.com>"]
 version = "1.0.0"
 description = "TACT is a tool for stochastic polytomy resolution, and generates complete phylogenies from incomplete ones. It uses birth-death-sampling estimators across an ultrametric phylogeny to generate branching times for unsampled taxa, using taxonomic information to compatibly place these unsampled taxa onto a backbone phylogeny."
 
+[deps]
+BlackBoxOptim = "a134a8b2-14d6-55f6-9291-3336d3ab0209"
+DataFrames = "a93c6f00-e57d-5684-b7b6-d8193f3e46c0"
+DelimitedFiles = "8bb1440f-4735-579b-a4ab-409b98df4dab"
+Distributed = "8ba89e20-285c-5b6f-9357-94700520ee1b"
+IntervalSets = "8197267c-284f-5f27-9208-e0e47529a953"
+LinearAlgebra = "37e2e46d-f89d-539d-b4ee-838fcccc9c8e"
+Logging = "56ddb016-857b-54e1-b83d-db4d58db5568"
+LoopVectorization = "bdcacae8-1622-11e9-2a5c-532679323890"
+MKL = "33e6dc65-8f57-5167-99aa-e5a354878fb2"
+NewickTree = "b0a14db8-6308-4ebc-8917-f72cd81f5094"
+Optim = "429524aa-4258-5aef-a3af-852621145aeb"
+Random = "9a3f8284-a2c9-5f02-9a11-845980a1fd5c"
+TOML = "fa267f1f-6049-4f14-aa54-33bafae1ed76"
+
 [compat]
+BlackBoxOptim = "0.6"
+DataFrames = "1"
+IntervalSets = "0.7"
+LoopVectorization = "0.12"
+MKL = "0.9"
+NewickTree = "0.4"
+Optim = "2"
 julia = "1"
 
 [extras]

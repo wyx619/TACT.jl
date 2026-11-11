@@ -1,0 +1,598 @@
+using NewickTree
+
+"""
+    CompactTree
+
+Array-based, mutation-friendly phylogenetic tree used by all TACT kernels.
+
+Unlike the read-only compact caches used by likelihood engines, this structure
+is meant to be modified in place: `tact_add_taxa` repeatedly grafts new nodes
+onto a backbone, locks edges, and refreshes node ages. All node- and
+edge-indexed arrays are dense, 1-based vectors that grow with `push!`; the
+counters `nnodes`, `nedges` and `ntips` describe the active prefix.
+
+# Invariants
+
+* Nodes are numbered `1:nnodes`; `root` is the id of the root node.
+* `parent_of_node[i]` is `0` for the root; `children[i]` lists direct children.
+* `node_edge_length[i]` is the length of the edge from `parent_of_node[i]` to
+  `i`. `NaN` means the length is absent (taxonomy trees carry no branch
+  lengths). The root's value is always `0`.
+* `edge_*` arrays are indexed by edge id, and `edge_of_child[i]` maps a node to
+  the id of its parent edge (`0` for the root). Edge ids are stable: a graft
+  appends new edges and rewires existing ones in place, never renumbers them,
+  so `edge_locked` survives topology changes.
+* `edge_locked[e]` implements upstream `lock_clade`: locking a clade means
+  setting `edge_locked[edge_of_child[d]] = true` for every proper descendant
+  `d` of the clade (plus the clade node itself when `stem=true`).
+* `dist_from_root`, `age`, traversals, tip ids and `tipname_to_id` are derived
+  quantities. Call `recompute_index!` after any topology or branch-length edit.
+"""
+mutable struct CompactTree
+    ntips::Int
+    nnodes::Int
+    nedges::Int
+    root::Int32
+
+    # Node-indexed state (core topology; maintained by edit operations).
+    parent_of_node::Vector{Int32}
+    children::Vector{Vector{Int32}}
+    is_tip::BitVector
+    node_labels::Vector{String}
+    node_edge_length::Vector{Float64}
+
+    # Edge-indexed state (core topology; stable ids).
+    parent_of_edge::Vector{Int32}
+    child_of_edge::Vector{Int32}
+    edge_length::Vector{Float64}
+    edge_locked::BitVector
+    edge_of_child::Vector{Int32}
+
+    # Derived state (rebuilt by recompute_index!).
+    dist_from_root::Vector{Float64}
+    age::Vector{Float64}
+    tree_height::Float64
+    preorder::Vector{Int32}
+    postorder::Vector{Int32}
+    postorder_internal::Vector{Int32}
+    tip_ids::Vector{Int32}
+    tipname_to_id::Dict{String, Int32}
+    tip_labels::Vector{String}
+end
+
+# Separator runs in taxon labels: whitespace, underscores and the
+# non-breaking spaces that spreadsheet exports frequently contain.
+const _LABEL_SEPARATORS = r"[\s_\u00a0]+"
+
+"""
+    normalize_label(label) -> String
+
+Collapse separator runs to single spaces and trim, mirroring the upstream
+`clean_name` helper. Quoted Newick labels arrive here already unquoted.
+"""
+function normalize_label(label::AbstractString)
+    return String(strip(replace(String(label), _LABEL_SEPARATORS => " ")))
+end
+
+"""
+    name_key(label) -> String
+
+Case-insensitive key shared by every spelling of a taxon label. Mirrors the
+upstream `name_key`; used for `tipname_to_id` lookups.
+"""
+name_key(label::AbstractString) = lowercase(normalize_label(label))
+
+@inline _is_ws(c::UInt8) = c == 0x20 || c == 0x09 || c == 0x0a || c == 0x0d
+
+@inline function _is_delim(c::UInt8)
+    return c == UInt8('(') || c == UInt8(')') || c == UInt8(',') ||
+           c == UInt8(':') || c == UInt8(';')
+end
+
+"""
+    _skip_ws_comments(bytes, i, n) -> Int
+
+Advance past whitespace and `[...]` Newick comments. Comments may contain
+any character except `]`, including semicolons and parentheses.
+"""
+function _skip_ws_comments(bytes, i::Int, n::Int)
+    while i <= n
+        c = bytes[i]
+        if _is_ws(c)
+            i += 1
+        elseif c == UInt8('[')
+            i += 1
+            while i <= n && bytes[i] != UInt8(']')
+                i += 1
+            end
+            i > n && throw(ArgumentError("Unterminated Newick comment"))
+            i += 1
+        else
+            break
+        end
+    end
+    return i
+end
+
+"""
+    _read_label(bytes, i, n) -> (String, Int)
+
+Read one label. Single-quoted labels may contain reserved characters; a
+doubled quote `''` represents one literal quote. Unquoted labels stop at a
+Newick delimiter or at the start of a comment.
+"""
+function _read_label(bytes, i::Int, n::Int)
+    i > n && return "", i
+    if bytes[i] == UInt8('\'')
+        buf = IOBuffer()
+        i += 1
+        closed = false
+        while i <= n
+            c = bytes[i]
+            if c == UInt8('\'')
+                if i < n && bytes[i + 1] == UInt8('\'')
+                    write(buf, UInt8('\''))
+                    i += 2
+                else
+                    i += 1
+                    closed = true
+                    break
+                end
+            else
+                write(buf, c)
+                i += 1
+            end
+        end
+        closed || throw(ArgumentError("Unterminated quoted Newick label"))
+        return String(take!(buf)), i
+    end
+    start = i
+    while i <= n && !_is_delim(bytes[i]) && bytes[i] != UInt8('[')
+        i += 1
+    end
+    stop = i - 1
+    while stop >= start && _is_ws(bytes[stop])
+        stop -= 1
+    end
+    return start <= stop ? String(bytes[start:stop]) : "", i
+end
+
+"""
+    _read_branch_length(bytes, i, n) -> (Float64, Int)
+
+Read a `:length` token. Returns `NaN` when no branch length is present, which
+lets taxonomy trees (topology-only Newick) parse successfully.
+"""
+function _read_branch_length(bytes, i::Int, n::Int)
+    i = _skip_ws_comments(bytes, i, n)
+    (i > n || bytes[i] != UInt8(':')) && return NaN, i
+    i = _skip_ws_comments(bytes, i + 1, n)
+    start = i
+    while i <= n && !_is_delim(bytes[i]) && !_is_ws(bytes[i]) && bytes[i] != UInt8('[')
+        i += 1
+    end
+    start <= i - 1 || throw(ArgumentError("Malformed Newick branch length"))
+    raw = String(bytes[start:i - 1])
+    value = tryparse(Float64, raw)
+    value === nothing && throw(ArgumentError("Malformed Newick branch length: $raw"))
+    return value, i
+end
+
+"""
+    _internal_label(label) -> String
+
+Numeric internal labels are bootstrap/support values and are discarded;
+string labels (taxonomic ranks) are kept. This resolves the ambiguity that
+plain `NewickTree` parsing leaves between `name` and `support`.
+"""
+function _internal_label(label::AbstractString)
+    isempty(label) && return ""
+    return tryparse(Float64, label) === nothing ? String(label) : ""
+end
+
+"""
+    _build_compact_tree(root, parent_of_node, children, is_tip, node_labels,
+                        node_edge_length) -> CompactTree
+
+Assemble a `CompactTree` from parsed node arrays, build the edge index, and
+refresh all derived arrays.
+"""
+function _build_compact_tree(
+    root::Int32,
+    parent_of_node::Vector{Int32},
+    children::Vector{Vector{Int32}},
+    is_tip::BitVector,
+    node_labels::Vector{String},
+    node_edge_length::Vector{Float64},
+)
+    nnodes = length(parent_of_node)
+    nnodes > 0 || throw(ArgumentError("Empty tree"))
+    node_edge_length[Int(root)] = 0.0
+
+    parent_of_edge = Int32[]
+    child_of_edge = Int32[]
+    edge_length = Float64[]
+    edge_locked = BitVector()
+    edge_of_child = zeros(Int32, nnodes)
+
+    for parent in 1:nnodes
+        isempty(children[parent]) && !is_tip[parent] &&
+            throw(ArgumentError("Internal node without children: $parent"))
+        for child in children[parent]
+            push!(parent_of_edge, Int32(parent))
+            push!(child_of_edge, child)
+            push!(edge_length, node_edge_length[Int(child)])
+            push!(edge_locked, false)
+            edge_of_child[Int(child)] = Int32(length(parent_of_edge))
+        end
+    end
+
+    tree = CompactTree(
+        count(is_tip), nnodes, length(parent_of_edge), root,
+        parent_of_node, children, is_tip, node_labels, node_edge_length,
+        parent_of_edge, child_of_edge, edge_length, edge_locked, edge_of_child,
+        Float64[], Float64[], 0.0,
+        Int32[], Int32[], Int32[], Int32[],
+        Dict{String, Int32}(), String[],
+    )
+    recompute_index!(tree)
+    return tree
+end
+
+"""
+    recompute_index!(tree) -> CompactTree
+
+Refresh every derived array after an in-place topology or branch-length edit:
+`dist_from_root`, `age`, `tree_height`, preorder/postorder traversals, tip ids
+and the name lookup. Node ids are not assumed to be in preorder, so grafted
+nodes (which receive larger ids) are handled correctly.
+"""
+function recompute_index!(tree::CompactTree)
+    n = tree.nnodes
+    dist = zeros(Float64, n)
+    visited = falses(n)
+    stack = Int32[tree.root]
+    while !isempty(stack)
+        node = pop!(stack)
+        i = Int(node)
+        visited[i] && continue
+        visited[i] = true
+        for child in tree.children[i]
+            j = Int(child)
+            bl = tree.node_edge_length[j]
+            dist[j] = dist[i] + (isnan(bl) ? 0.0 : bl)
+            push!(stack, child)
+        end
+    end
+    all(visited) || throw(ArgumentError("CompactTree has nodes unreachable from the root"))
+
+    height = 0.0
+    for i in 1:n
+        tree.is_tip[i] && (height = max(height, dist[i]))
+    end
+    tree.dist_from_root = dist
+    tree.age = [height - d for d in dist]
+    tree.tree_height = height
+
+    pre = Int32[]
+    post = Int32[]
+    post_internal = Int32[]
+    walk = Tuple{Int32, Bool}[(tree.root, false)]
+    while !isempty(walk)
+        node, leaving = pop!(walk)
+        if !leaving
+            push!(pre, node)
+            push!(walk, (node, true))
+            for child in Iterators.reverse(tree.children[Int(node)])
+                push!(walk, (child, false))
+            end
+        else
+            push!(post, node)
+            tree.is_tip[Int(node)] || push!(post_internal, node)
+        end
+    end
+    tree.preorder = pre
+    tree.postorder = post
+    tree.postorder_internal = post_internal
+
+    tips = Int32[i for i in 1:n if tree.is_tip[i]]
+    tree.tip_ids = tips
+    tree.tip_labels = [tree.node_labels[Int(i)] for i in tips]
+    empty!(tree.tipname_to_id)
+    for (k, label) in enumerate(tree.tip_labels)
+        tree.tipname_to_id[name_key(label)] = tips[k]
+    end
+    return tree
+end
+
+"""
+    _parse_one_tree(bytes, i, n) -> (CompactTree, Int)
+
+Parse one Newick tree starting at byte `i`, stopping after its terminating
+semicolon. Uses an explicit stack so deeply ladderized trees do not overflow
+the call stack.
+"""
+function _parse_one_tree(bytes, i::Int, n::Int)
+    parent_of_node = Int32[]
+    children = Vector{Vector{Int32}}()
+    is_tip = BitVector()
+    node_labels = String[]
+    node_edge_length = Float64[]
+    stack = Int32[]
+    root = Int32(0)
+
+    while i <= n
+        i = _skip_ws_comments(bytes, i, n)
+        i > n && throw(ArgumentError("Malformed Newick tree: missing semicolon"))
+        c = bytes[i]
+
+        if c == UInt8('(')
+            idx = Int32(length(parent_of_node) + 1)
+            push!(parent_of_node, isempty(stack) ? Int32(0) : stack[end])
+            push!(children, Int32[])
+            push!(is_tip, false)
+            push!(node_labels, "")
+            push!(node_edge_length, NaN)
+            root == 0 && (root = idx)
+            isempty(stack) || push!(children[Int(stack[end])], idx)
+            push!(stack, idx)
+            i += 1
+
+        elseif c == UInt8(',')
+            isempty(stack) && throw(ArgumentError("Malformed Newick tree: unexpected comma"))
+            i += 1
+
+        elseif c == UInt8(')')
+            isempty(stack) && throw(ArgumentError("Malformed Newick tree: unbalanced parentheses"))
+            idx = pop!(stack)
+            i += 1
+            label, i = _read_label(bytes, i, n)
+            node_labels[Int(idx)] = _internal_label(String(label))
+            bl, i = _read_branch_length(bytes, i, n)
+            node_edge_length[Int(idx)] = bl
+
+        elseif c == UInt8(':')
+            throw(ArgumentError("Malformed Newick tree: unexpected branch length"))
+
+        elseif c == UInt8(';')
+            root == 0 && throw(ArgumentError("Malformed Newick tree: missing root"))
+            isempty(stack) || throw(ArgumentError("Malformed Newick tree: unbalanced parentheses"))
+            tree = _build_compact_tree(root, parent_of_node, children, is_tip,
+                                       node_labels, node_edge_length)
+            return tree, i + 1
+
+        else
+            label, next_i = _read_label(bytes, i, n)
+            isempty(label) && throw(ArgumentError("Malformed Newick tree: empty tip label"))
+            idx = Int32(length(parent_of_node) + 1)
+            push!(parent_of_node, isempty(stack) ? Int32(0) : stack[end])
+            push!(children, Int32[])
+            push!(is_tip, true)
+            push!(node_labels, String(label))
+            push!(node_edge_length, NaN)
+            root == 0 && (root = idx)
+            isempty(stack) || push!(children[Int(stack[end])], idx)
+            bl, next_i = _read_branch_length(bytes, next_i, n)
+            node_edge_length[Int(idx)] = bl
+            i = next_i
+        end
+    end
+    throw(ArgumentError("Malformed Newick tree: missing semicolon"))
+end
+
+"""
+    _parse_newick_trees(text) -> Vector{CompactTree}
+
+Tokenize `text` into all Newick trees it contains. Quoted labels, bracket
+comments, internal labels and optional branch lengths are supported.
+"""
+function _parse_newick_trees(text::AbstractString)
+    bytes = codeunits(String(text))
+    n = length(bytes)
+    trees = CompactTree[]
+    i = 1
+    while true
+        i = _skip_ws_comments(bytes, i, n)
+        i > n && break
+        tree, i = _parse_one_tree(bytes, i, n)
+        push!(trees, tree)
+    end
+    isempty(trees) && throw(ArgumentError("No Newick trees found"))
+    return trees
+end
+
+"""
+    parse_newick(text) -> CompactTree
+
+Parse exactly one Newick tree from a string. Throws if more than one tree is
+present; use `parse_newick_many` for replicate output. Labels are kept
+verbatim after unquoting; call `read_newick` (or `clean_tree_names!`) to
+normalise them, matching the upstream parse-then-clean split.
+"""
+function parse_newick(text::AbstractString)
+    trees = _parse_newick_trees(text)
+    length(trees) == 1 || throw(ArgumentError(
+        "Expected one Newick tree, found $(length(trees)); use parse_newick_many"))
+    return trees[1]
+end
+
+"""
+    parse_newick_many(text) -> Vector{CompactTree}
+
+Parse every Newick tree in `text`. Trees are separated by semicolons and may
+span multiple lines, as in the multi-replicate output of `tact_add_taxa`.
+"""
+parse_newick_many(text::AbstractString) = _parse_newick_trees(text)
+
+"""
+    _read_newick_text(path) -> String
+
+Read a Newick file as text, drop a leading UTF-8 BOM, and trim surrounding
+whitespace. Reading before parsing avoids path-encoding ambiguities.
+"""
+function _read_newick_text(path::AbstractString)
+    isfile(path) || throw(ArgumentError("Tree file does not exist: $path"))
+    text = replace(String(read(path, String)), "\uFEFF" => "")
+    return String(strip(text))
+end
+
+"""
+    read_tree(path) -> CompactTree
+
+Read a single Newick tree from `path`. Throws when the file holds more than
+one tree; use `read_trees` for replicate files.
+"""
+function read_tree(path::AbstractString)
+    trees = _parse_newick_trees(_read_newick_text(path))
+    length(trees) == 1 || throw(ArgumentError(
+        "Expected one Newick tree in $path, found $(length(trees)); use read_trees"))
+    return trees[1]
+end
+
+"""
+    read_trees(path) -> Vector{CompactTree}
+
+Read every Newick tree from `path`, one per line or separated by semicolons.
+"""
+read_trees(path::AbstractString) = _parse_newick_trees(_read_newick_text(path))
+
+"""
+    serialize_tree(node::NewickTree.Node) -> CompactTree
+
+Convert a tree already parsed by `NewickTree` into `CompactTree`. This is the
+ingest boundary for callers that hold a `NewickTree.Node`. Numeric support
+values become empty labels; string labels are preserved.
+"""
+function serialize_tree(node::N) where {N <: NewickTree.Node}
+    root_node = node
+    while !NewickTree.isroot(root_node)
+        root_node = root_node.parent
+    end
+
+    parent_of_node = Int32[]
+    children = Vector{Vector{Int32}}()
+    is_tip = BitVector()
+    node_labels = String[]
+    node_edge_length = Float64[]
+
+    stack = Tuple{N, Int32}[(root_node, Int32(0))]
+    while !isempty(stack)
+        n, parent_idx = pop!(stack)
+        idx = Int32(length(parent_of_node) + 1)
+        push!(parent_of_node, parent_idx)
+        push!(children, Int32[])
+        push!(node_edge_length, NewickTree.isroot(n) ? 0.0 : Float64(NewickTree.distance(n)))
+        push!(node_labels, _internal_label(String(NewickTree.name(n))))
+        parent_idx == 0 || push!(children[Int(parent_idx)], idx)
+        kids = isdefined(n, :children) ? n.children : N[]
+        push!(is_tip, isempty(kids))
+        for child in Iterators.reverse(kids)
+            push!(stack, (child, idx))
+        end
+    end
+    return _build_compact_tree(Int32(1), parent_of_node, children, is_tip,
+                               node_labels, node_edge_length)
+end
+
+"""
+    _newick_label(label) -> String
+
+Format a label for Newick output: spaces become underscores, and labels
+containing Newick-reserved characters are single-quoted with doubled quotes.
+Mirrors the upstream `quote()` helper.
+"""
+function _newick_label(label::AbstractString)
+    s = String(label)
+    if occursin(r"[()\[\]':;,_\"\t\r\n]", s)
+        return "'" * replace(s, "'" => "''") * "'"
+    end
+    return replace(s, " " => "_")
+end
+
+"""
+    _branch_length_string(tree, node) -> String
+
+Return the `:length` suffix for a node, or `""` when absent or at the root.
+"""
+function _branch_length_string(tree::CompactTree, node::Int32)
+    node == tree.root && return ""
+    bl = tree.node_edge_length[Int(node)]
+    return isnan(bl) ? "" : ":" * string(bl)
+end
+
+"""
+    write_newick(tree; internal_labels=true) -> String
+
+Serialize a `CompactTree` to a Newick string. An explicit event stack is used
+instead of recursion so that deeply ladderized trees do not overflow the
+stack. Set `internal_labels=false` to omit taxonomic rank labels.
+"""
+function write_newick(tree::CompactTree; internal_labels::Bool=true)
+    io = IOBuffer()
+    # Events are node ids (emit a subtree) or literal strings (emit verbatim).
+    events = Vector{Any}()
+    push!(events, tree.root)
+    while !isempty(events)
+        ev = pop!(events)
+        if ev isa Integer
+            node = Int32(ev)
+            if tree.is_tip[Int(node)]
+                print(io, _newick_label(tree.node_labels[Int(node)]))
+                print(io, _branch_length_string(tree, node))
+            else
+                kids = tree.children[Int(node)]
+                # Push in reverse so popping yields "(", children, ")", label, length.
+                push!(events, _branch_length_string(tree, node))
+                push!(events, internal_labels ? _newick_label(tree.node_labels[Int(node)]) : "")
+                push!(events, ")")
+                for j in length(kids):-1:1
+                    push!(events, kids[j])
+                    j > 1 && push!(events, ",")
+                end
+                push!(events, "(")
+            end
+        else
+            print(io, ev)
+        end
+    end
+    print(io, ";")
+    return String(take!(io))
+end
+
+"""
+    write_newick(path, tree; internal_labels=true)
+
+Write a single Newick tree to `path`.
+"""
+function write_newick(path::AbstractString, tree::CompactTree; internal_labels::Bool=true)
+    open(path, "w") do io
+        write(io, write_newick(tree; internal_labels=internal_labels) * "\n")
+    end
+end
+
+"""
+    write_nexus(trees) -> String
+
+Serialize one or more trees into a minimal NEXUS TREES block. Tip labels are
+written inline; a TAXA/TRANSLATE block is not emitted.
+"""
+function write_nexus(trees::Union{CompactTree, AbstractVector{<:CompactTree}})
+    list = trees isa CompactTree ? [trees] : trees
+    io = IOBuffer()
+    println(io, "#NEXUS")
+    println(io, "begin trees;")
+    for (k, tree) in enumerate(list)
+        println(io, "  tree tree_$k = [&R] ", write_newick(tree))
+    end
+    println(io, "end;")
+    return String(take!(io))
+end
+
+"""
+    tip_id(tree, name) -> Union{Int32, Nothing}
+
+Look up a tip node id by label using the case/space-insensitive `name_key`.
+Returns `nothing` when the label is not a tip of this tree.
+"""
+tip_id(tree::CompactTree, name::AbstractString) =
+    get(tree.tipname_to_id, name_key(name), nothing)
