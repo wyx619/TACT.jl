@@ -112,14 +112,16 @@ copy-sorted when it is already sorted, which is the case for every internal
 caller (they come from `get_ages`).
 """
 function lik_constant(vec::Tuple{<:Real, <:Real}, rho::Real, t::AbstractVector{<:Real};
-                      root::Int=1, survival::Int=1, p1fun::Function=p1)
+                      root::Int=1, survival::Int=1, p1fun::Function=p1,
+                      scratch::Union{Nothing, Vector{Float64}}=nothing)
     l, m = Float64(vec[1]), Float64(vec[2])
     rho = Float64(rho)
     isempty(t) && throw(ArgumentError("lik_constant: empty age vector"))
     sorted = issorted(t; rev=true) ? t : sort(collect(Float64, t); rev=true)
     logl = log(l)
     if p1fun === p1
-        return _lik_constant_p1(l, m, rho, sorted, root, survival)
+        buf = scratch === nothing ? Vector{Float64}(undef, length(sorted)) : scratch
+        return _lik_constant_p1(l, m, rho, sorted, root, survival, buf)
     end
     lik = (root + 1) * log(p1fun(sorted[1], l, m, rho))
     @inbounds for i in 2:length(sorted)
@@ -140,12 +142,14 @@ end
 # bit-reproducible) and, with the extra validation pass it needs, runs *slower*
 # than this scalar loop (45 ms vs 36 ms per `run_precalcs` on Carangaria).
 function _lik_constant_p1(l::Float64, m::Float64, rho::Float64,
-                          ages::AbstractVector{<:Real}, root::Int, survival::Int)
+                          ages::AbstractVector{<:Real}, root::Int, survival::Int,
+                          scratch::Vector{Float64})
     r = l - m
     r2 = r * r
     rhol = rho * l
     b = l * (1 - rho) - m
     c = rho * r2
+    n = length(ages)
     @inline function p1fast(t)
         e = exp(-r * t)
         d = rhol + b * e
@@ -153,17 +157,43 @@ function _lik_constant_p1(l::Float64, m::Float64, rho::Float64,
         isfinite(res) || (res = Float64(p1_exact(t, l, m, rho)))
         return res != 0.0 ? res : floatmin(Float64)
     end
-    lik = (root + 1) * log(p1fast(ages[1]))
+    if n < 8
+        lik = (root + 1) * log(p1fast(ages[1]))
+        logl = log(l)
+        @inbounds for i in 2:n
+            lik += logl + log(p1fast(ages[i]))
+        end
+        survival == 1 && (lik -= (root + 1) * log(1 - p0(ages[1], l, m, rho)))
+        return -lik
+    end
+    # Vectorised: compute every p1 first, then reduce. `log` dominates the
+    # reduction, so the two passes are kept separate.
+    resize!(scratch, n)
+    @inbounds @simd for i in 1:n
+        e = exp(-r * ages[i])
+        d = rhol + b * e
+        scratch[i] = c * e / (d * d)
+    end
+    usable = true
+    @inbounds for i in 1:n
+        v = scratch[i]
+        (isfinite(v) && v != 0.0) || (usable = false; break)
+    end
+    if !usable
+        @inbounds for i in 1:n
+            v = scratch[i]
+            (isfinite(v) && v != 0.0) || (scratch[i] = p1(ages[i], l, m, rho))
+        end
+    end
     logl = log(l)
-    @inbounds for i in 2:length(ages)
-        lik += logl + log(p1fast(ages[i]))
+    acc = 0.0
+    @inbounds @simd for i in 2:n
+        acc += log(scratch[i])
     end
-    if survival == 1
-        lik -= (root + 1) * log(1 - p0(ages[1], l, m, rho))
-    end
+    lik = (root + 1) * log(scratch[1]) + (n - 1) * logl + acc
+    survival == 1 && (lik -= (root + 1) * log(1 - p0(ages[1], l, m, rho)))
     return -lik
 end
-
 """
     crown_capture_probability(n, k) -> Float64
 
@@ -261,17 +291,37 @@ end
 # Negative log-likelihood in (birth, turnover) form. The factored denominator
 # avoids subtracting nearly equal birth/death terms at the critical boundary.
 function _stable_bd_nll(birth::Float64, turnover::Float64, rho::Float64,
-                        ages::Vector{Float64})
+                        ages::Vector{Float64}, scratch::Union{Nothing, Vector{Float64}}=nothing)
     ts = issorted(ages; rev=true) ? ages : sort(ages; rev=true)
-    logden(t) = log(turnover * exp(-turnover * t) +
-                    rho * birth * (-expm1(-turnover * t)))
+    n = length(ts)
     constant = log(birth) + log(rho) + 2log(turnover)
-    value = -2 * (log(turnover) - turnover * ts[1] - logden(ts[1]))
-    @inbounds for i in 2:length(ts)
-        t = ts[i]
-        value -= constant - turnover * t - 2logden(t)
+    @inline function logden(t)
+        log(turnover * exp(-turnover * t) +
+            rho * birth * (-expm1(-turnover * t)))
     end
-    return value
+    if n < 8
+        value = -2 * (log(turnover) - turnover * ts[1] - logden(ts[1]))
+        @inbounds for i in 2:n
+            t = ts[i]
+            value -= constant - turnover * t - 2logden(t)
+        end
+        return value
+    end
+    # Vectorised: the `exp`/`expm1` work is separable per age, then the
+    # logarithms are reduced in a second pass.
+    buf = scratch === nothing ? Vector{Float64}(undef, n) : scratch
+    resize!(buf, n)
+    @inbounds @simd for i in 1:n
+        t = ts[i]
+        e1 = exp(-turnover * t)
+        buf[i] = turnover * e1 + rho * birth * (-expm1(-turnover * t))
+    end
+    acc = 0.0
+    @inbounds @simd for i in 2:n
+        acc += log(buf[i])
+    end
+    return -2 * (log(turnover) - turnover * ts[1] - log(buf[1])) -
+           (n - 1) * constant + turnover * sum(@view ts[2:n]) + 2acc
 end
 
 """
@@ -291,7 +341,9 @@ function optim_bd(ages::AbstractVector{<:Real}, sampling::Real; min_bound::Float
     lower = [min_bound, 0.0]
     upper = [100.0, 1 - min_bound]
     x0 = [init_r, min_bound]
-    objective = x -> lik_constant(get_bd(x[1], x[2]), sampling, a)
+    # One scratch buffer per clade, reused by every objective evaluation.
+    scratch = Vector{Float64}(undef, length(a))
+    objective = x -> lik_constant(get_bd(x[1], x[2]), sampling, a; scratch=scratch)
     result = try
         two_step_optim(objective, x0, lower, upper)
     catch err
@@ -304,7 +356,8 @@ function optim_bd(ages::AbstractVector{<:Real}, sampling::Real; min_bound::Float
         scaled_init = max(1e-3,
                           (log((length(scaled) + 1) / sampling) - log(2)) /
                           maximum(scaled))
-        scaled_objective = x -> lik_constant(get_bd(x[1], x[2]), sampling, scaled)
+        scaled_objective = x -> lik_constant(get_bd(x[1], x[2]), sampling, scaled;
+                                             scratch=scratch)
         try
             solution = two_step_optim(scaled_objective, [scaled_init, min_bound],
                                       lower, upper)
@@ -325,6 +378,7 @@ function optim_bd(ages::AbstractVector{<:Real}, sampling::Real; min_bound::Float
         end
     end
     if result[2] > 0.99
+        stable_scratch = Vector{Float64}(undef, length(a))
         try
             log_objective = x -> objective((exp(x[1]), x[2]))
             log_lower = [log(lower[1]), lower[2]]
@@ -348,14 +402,15 @@ function optim_bd(ages::AbstractVector{<:Real}, sampling::Real; min_bound::Float
             boundary_r(b) = max(min_bound, b * min_bound * (1 + 1e-7))
             boundary_loss(x) = begin
                 b = exp(x)
-                _stable_bd_nll(b, boundary_r(b), Float64(sampling), a)
+                _stable_bd_nll(b, boundary_r(b), Float64(sampling), a, stable_scratch)
             end
             bound = Optim.optimize(boundary_loss, log(min_bound),
                                    log(100.0 / min_bound), Optim.Brent())
             b = exp(Optim.minimizer(bound))
             r = boundary_r(b)
             current_birth, _ = get_bd(result[1], result[2])
-            current_loss = _stable_bd_nll(current_birth, result[1], Float64(sampling), a)
+            current_loss = _stable_bd_nll(current_birth, result[1], Float64(sampling),
+                                          a, stable_scratch)
             if Optim.converged(bound) && isfinite(Optim.minimum(bound)) &&
                Optim.minimum(bound) < current_loss
                 return (b, b - r)
@@ -417,13 +472,13 @@ function get_new_times(rng::AbstractRNG, ages::AbstractVector{<:Real}, birth::Re
     # `times` never changes inside the loop, so both the integration values and
     # the cumulative rank weights are computed once.
     iv = Vector{Float64}(undef, n)
-    @inbounds for i in 1:n
+    @inbounds @simd for i in 1:n
         iv[i] = intp1(times[i], birth, death)
     end
     cum = Float64[]
     if n > 2
         distr = Vector{Float64}(undef, n - 1)
-        @inbounds for i in 1:(n - 1)
+        @inbounds @simd for i in 1:(n - 1)
             distr[i] = i * (iv[i] - iv[i + 1])
         end
         dsum = sum(distr)
