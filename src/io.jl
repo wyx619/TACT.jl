@@ -64,6 +64,10 @@ mutable struct CompactTree
     # labels that are already spelled exactly like the tree's, which avoids
     # recomputing `name_key` on every query.
     tip_label_to_id::Dict{String, Int32}
+    # Grafts update ages, root distances and tip lookups in place; the traversal
+    # orders (`preorder`/`postorder`/`postorder_internal`) are left stale and
+    # rebuilt by `recompute_index!`.
+    traversal_dirty::Bool
 end
 
 # Separator runs in taxon labels: whitespace, underscores and the
@@ -254,7 +258,7 @@ function _build_compact_tree(
         parent_of_edge, child_of_edge, edge_length, edge_locked, edge_of_child,
         Float64[], Float64[], 0.0,
         Int32[], Int32[], Int32[], Int32[],
-        Dict{String, Int32}(), String[], Dict{String, Int32}(),
+        Dict{String, Int32}(), String[], Dict{String, Int32}(), false,
     )
     recompute_index!(tree)
     return tree
@@ -357,6 +361,83 @@ function recompute_index!(tree::CompactTree; update_tip_index::Bool=true)
             exact[label] = tips[k]
         end
     end
+    tree.traversal_dirty = false
+    return tree
+end
+
+"""
+    _append_derived!(tree, first_new, count, seed_node)
+
+Update derived state for the `count` nodes appended by a graft, without a full
+rebuild.
+
+Ages are recomputed with exactly the same bottom-up rule as `recompute_index!`
+(`max(child.age + child.edge_length)`), so appended nodes agree bit-for-bit
+with a full rebuild even when the tree is not ultrametric. Because the local
+nodes are appended parents-first, one reverse pass suffices; their children are
+either later appended nodes or existing ones whose ages are already correct.
+
+`dist_from_root` is *not* maintained: a graft rewrites the focal edge length
+from node ages (upstream `graft_node`), which can stretch that branch on a
+non-ultrametric tree and changes root distances in the focal subtree. Root
+distances and traversal orders are marked stale for `recompute_index!`;
+`ladderize!`, `add_missing_taxa` and `check_ultrametric` refresh them first.
+"""
+function _append_derived!(tree::CompactTree, first_new::Integer, count::Integer,
+                          seed_node::Integer)
+    age = tree.age
+    is_tip = tree.is_tip
+    children = tree.children
+    edge_len = tree.node_edge_length
+    base = Int(first_new)
+    m = Int(count)
+    @inbounds for i in m:-1:1
+        id = base + i - 1
+        if is_tip[id]
+            age[id] = 0.0
+        else
+            best = 0.0
+            for c in children[id]
+                j = Int(c)
+                bl = edge_len[j]
+                v = age[j] + (isnan(bl) ? 0.0 : bl)
+                v > best && (best = v)
+            end
+            age[id] = best
+        end
+    end
+    @inbounds for i in 1:m
+        id = base + i - 1
+        is_tip[id] || continue
+        tid = Int32(id)
+        push!(tree.tip_ids, tid)
+        label = tree.node_labels[id]
+        push!(tree.tip_labels, label)
+        tree.tipname_to_id[name_key(label)] = tid
+        tree.tip_label_to_id[label] = tid
+    end
+    # The split rewrote the focal edge from node ages, so the ancestors between
+    # `seed` and the root must be re-maximised to stay bit-identical to a full
+    # rebuild. The chain is short (tree depth), so this is cheap.
+    parent_of_node = tree.parent_of_node
+    @inbounds begin
+        cur = Int(seed_node)
+        while cur != 0
+            if !is_tip[cur]
+                best = 0.0
+                for c in children[cur]
+                    j = Int(c)
+                    bl = edge_len[j]
+                    v = age[j] + (isnan(bl) ? 0.0 : bl)
+                    v > best && (best = v)
+                end
+                age[cur] = best
+            end
+            cur = Int(parent_of_node[cur])
+        end
+        tree.tree_height = age[Int(tree.root)]
+    end
+    tree.traversal_dirty = true
     return tree
 end
 

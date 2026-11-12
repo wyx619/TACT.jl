@@ -437,15 +437,7 @@ function graft_clade!(tree::CompactTree, recipient::Int32, times, species;
     tree.edge_length[Int(chosen)] = graft_age - focal_age
     tree.edge_of_child[Int(focal)] = chosen
 
-    recompute_index!(tree; update_tip_index=false)
-    # Only the clade's own tips are new; existing labels are unchanged.
-    for (k, tip) in enumerate(tree.tip_ids)
-        if Int(tip) > first_new_node
-            label = tree.tip_labels[k]
-            tree.tipname_to_id[name_key(label)] = tip
-            tree.tip_label_to_id[label] = tip
-        end
-    end
+    _append_derived!(tree, Int(g), m, Int(seed))
     return attached_above ? g : recipient
 end
 
@@ -456,6 +448,8 @@ Reorder children by the number of tips they subtend, so generated trees have a
 stable, human-readable shape. Cosmetic only; mirrors DendroPy `ladderize`.
 """
 function ladderize!(tree::CompactTree; ascending::Bool=true)
+    # Grafts leave the traversal orders stale; rebuild them before counting.
+    tree.traversal_dirty && recompute_index!(tree; update_tip_index=false)
     counts = zeros(Int, tree.nnodes)
     is_tip = tree.is_tip
     children = tree.children
@@ -624,6 +618,8 @@ function add_missing_taxa(tree::CompactTree, taxonomy::CompactTree, rates::Rates
     end
 
     is_binary(tree, tree.root) || throw(ArgumentError("Tree is not binary!"))
+    # Grafts left the traversal orders stale; hand back a fully refreshed tree.
+    tree.traversal_dirty && recompute_index!(tree; update_tip_index=false)
     return tree
 end
 

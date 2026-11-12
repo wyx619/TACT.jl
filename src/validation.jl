@@ -89,6 +89,8 @@ end
 Throw when tip root-distances differ by more than the relative tolerance.
 """
 function check_ultrametric(tree::CompactTree; rtol::Float64=1e-6)
+    # A graft marks derived state stale; refresh before reading root distances.
+    tree.traversal_dirty && recompute_index!(tree; update_tip_index=false)
     isempty(tree.tip_ids) && return tree
     d = [tree.dist_from_root[Int(i)] for i in tree.tip_ids]
     lo, hi = extrema(d)

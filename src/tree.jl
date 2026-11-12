@@ -446,12 +446,13 @@ function graft!(tree::CompactTree, recipient::Int32, graft_age::Float64,
 
     g = Int32(tree.nnodes + 1)
     l = Int32(tree.nnodes + 2)
+    seed_age = @inbounds tree.age[Int(seed)]
     push!(tree.parent_of_node, seed, g)
     push!(tree.children, Int32[l, focal], Int32[])
     push!(tree.is_tip, false, true)
     push!(tree.node_labels, "", String(leaf_label))
     push!(tree.node_creation_method, creation_method, creation_method)
-    push!(tree.node_edge_length, tree.age[Int(seed)] - graft_age, graft_age)
+    push!(tree.node_edge_length, seed_age - graft_age, graft_age)
     push!(tree.dist_from_root, 0.0, 0.0)
     push!(tree.age, graft_age, 0.0)
     push!(tree.edge_of_child, Int32(0), Int32(0))
@@ -472,15 +473,13 @@ function graft!(tree::CompactTree, recipient::Int32, graft_age::Float64,
     e2 = Int32(tree.nedges + 2)
     push!(tree.parent_of_edge, seed, g)
     push!(tree.child_of_edge, g, l)
-    push!(tree.edge_length, tree.age[Int(seed)] - graft_age, graft_age)
+    push!(tree.edge_length, seed_age - graft_age, graft_age)
     push!(tree.edge_locked, false, false)
     tree.edge_of_child[Int(g)] = e1
     tree.edge_of_child[Int(l)] = e2
     tree.nedges += 2
 
-    recompute_index!(tree; update_tip_index=false)
-    tree.tipname_to_id[name_key(leaf_label)] = l
-    tree.tip_label_to_id[String(leaf_label)] = l
+    _append_derived!(tree, Int(g), 2, Int(seed))
     return attached_above ? g : recipient
 end
 
