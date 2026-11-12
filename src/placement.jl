@@ -470,7 +470,9 @@ function ladderize!(tree::CompactTree; ascending::Bool=true)
         length(kids) > 1 &&
             sort!(kids; by=c -> counts[Int(c)], rev=!ascending, alg=MergeSort)
     end
-    recompute_index!(tree)
+    # Labels never change while ladderizing, and the tip index is maintained
+    # incrementally by grafts, so only the traversal orders need refreshing.
+    recompute_index!(tree; update_tip_index=false)
     return tree
 end
 
@@ -519,11 +521,17 @@ function add_missing_taxa(tree::CompactTree, taxonomy::CompactTree, rates::Rates
         extant_species = intersect(species, tree_tips)
         ccp = rates[taxon].ccp
 
-        descendant_labels = Set(taxonomy.node_labels[Int(d)]
-                                for d in descendant_nodes(taxonomy, taxon_node)
-                                if !taxonomy.is_tip[Int(d)] &&
-                                   !isempty(taxonomy.node_labels[Int(d)]))
-        clades_to_generate = intersect(full_clades, descendant_labels)
+        # Only ranks already queued as full clades can match; when nothing is
+        # queued, walking the subtree would be wasted work.
+        clades_to_generate = if isempty(full_clades)
+            Set{String}()
+        else
+            intersect(full_clades,
+                      Set(taxonomy.node_labels[Int(d)]
+                          for d in descendant_nodes(taxonomy, taxon_node)
+                          if !taxonomy.is_tip[Int(d)] &&
+                             !isempty(taxonomy.node_labels[Int(d)])))
+        end
 
         if isempty(extant_species)
             push!(full_clades, taxon)
@@ -589,10 +597,13 @@ function add_missing_taxa(tree::CompactTree, taxonomy::CompactTree, rates::Rates
             node = graft_clade!(tree, node, times, full_node_species; stem=stem, rng=rng)
             placed!(report, full_node_species, taxon; new_clade=clade)
             union!(tree_tips, full_node_species)
-            extant_species = intersect(species, tree_tips)
             delete!(full_clades, clade)
             is_binary(tree, node) || throw(ArgumentError("Tree is not binary!"))
         end
+
+        # The loop never reads `extant_species`, so recompute it once here
+        # rather than after every generated clade.
+        extant_species = intersect(species, tree_tips)
 
         if extant_species == species
             lock_clade!(tree, node)
@@ -608,7 +619,8 @@ function add_missing_taxa(tree::CompactTree, taxonomy::CompactTree, rates::Rates
             "$taxon is no longer monophyletic after adding clades"))
         times = get_new_branching_times(rng, rates, tree, node, taxonomy, taxon_node;
                                         tyoung=get_min_age(tree, node), min_ccp=min_ccp)
-        new_species = sort(collect(setdiff(species, tree_tips)))
+        new_species = String[s for s in species if !(s in tree_tips)]
+        sort!(new_species)
         node = fill_new_taxa!(tree, node, new_species, times;
                               stem=ccp < min_ccp, rng=rng)
         placed!(report, new_species, taxon)
