@@ -162,7 +162,20 @@ end
     @test length(tree.node_creation_method) == tree.nnodes
 end
 
+@testset "io: incremental tip index after graft" begin
+    tree = parse_newick("((A:1,B:1):1,C:2);")
+    full = copy(tree.tipname_to_id)
+    graft!(tree, tip_id(tree, "A"), 0.5, "D"; stem=true, rng=MersenneTwister(2),
+           creation_method="fill_new_taxa")
+    incremental = copy(tree.tipname_to_id)
+    @test tip_id(tree, "D") !== nothing
+    recompute_index!(tree)
+    @test incremental == tree.tipname_to_id
+    @test keys(full) ⊆ keys(incremental)
+end
+
 @testset "io: edge cases" begin
+
     @test parse_newick("(A);").ntips == 1
     @test_throws ArgumentError parse_newick("(A,B)")
     @test_throws ArgumentError parse_newick("((A,B);")

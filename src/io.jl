@@ -249,8 +249,11 @@ Refresh every derived array after an in-place topology or branch-length edit:
 `dist_from_root`, `age`, `tree_height`, preorder/postorder traversals, tip ids
 and the name lookup. Node ids are not assumed to be in preorder, so grafted
 nodes (which receive larger ids) are handled correctly.
+
+`update_tip_index=false` skips rebuilding `tipname_to_id`; graft operations use
+it and then add only the one new tip, since existing labels never change.
 """
-function recompute_index!(tree::CompactTree)
+function recompute_index!(tree::CompactTree; update_tip_index::Bool=true)
     n = tree.nnodes
     dist = zeros(Float64, n)
     visited = falses(n)
@@ -309,9 +312,11 @@ function recompute_index!(tree::CompactTree)
     tips = Int32[i for i in 1:n if tree.is_tip[i]]
     tree.tip_ids = tips
     tree.tip_labels = [tree.node_labels[Int(i)] for i in tips]
-    empty!(tree.tipname_to_id)
-    for (k, label) in enumerate(tree.tip_labels)
-        tree.tipname_to_id[name_key(label)] = tips[k]
+    if update_tip_index
+        empty!(tree.tipname_to_id)
+        for (k, label) in enumerate(tree.tip_labels)
+            tree.tipname_to_id[name_key(label)] = tips[k]
+        end
     end
     return tree
 end

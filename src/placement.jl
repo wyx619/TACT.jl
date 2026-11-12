@@ -364,6 +364,7 @@ function graft_clade!(tree::CompactTree, recipient::Int32, times, species;
     end
 
     # Map every local node to a fresh main-tree node id, then append them all.
+    first_new_node = tree.nnodes + 1
     main = Vector{Int32}(undef, m)
     for i in 1:m
         main[i] = Int32(tree.nnodes + i)
@@ -419,7 +420,12 @@ function graft_clade!(tree::CompactTree, recipient::Int32, times, species;
     tree.edge_length[Int(chosen)] = graft_age - focal_age
     tree.edge_of_child[Int(focal)] = chosen
 
-    recompute_index!(tree)
+    recompute_index!(tree; update_tip_index=false)
+    # Only the clade's own tips are new; existing labels are unchanged.
+    for (k, tip) in enumerate(tree.tip_ids)
+        Int(tip) > first_new_node &&
+            (tree.tipname_to_id[name_key(tree.tip_labels[k])] = tip)
+    end
     return attached_above ? g : recipient
 end
 

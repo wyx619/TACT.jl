@@ -312,7 +312,8 @@ function graft!(tree::CompactTree, recipient::Int32, graft_age::Float64,
     tree.edge_of_child[Int(l)] = e2
     tree.nedges += 2
 
-    recompute_index!(tree)
+    recompute_index!(tree; update_tip_index=false)
+    tree.tipname_to_id[name_key(leaf_label)] = l
     return attached_above ? g : recipient
 end
 
