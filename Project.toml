@@ -1,7 +1,7 @@
 name = "tact"
 uuid = "71222f4a-8eca-4c17-be80-bed21cb589c1"
-authors = ["FFishCar <wth0322@hotmail.com>"]
 version = "1.0.0"
+authors = ["FFishCar <wth0322@hotmail.com>"]
 description = "TACT is a tool for stochastic polytomy resolution, and generates complete phylogenies from incomplete ones. It uses birth-death-sampling estimators across an ultrametric phylogeny to generate branching times for unsampled taxa, using taxonomic information to compatibly place these unsampled taxa onto a backbone phylogeny."
 
 [deps]
@@ -10,6 +10,7 @@ LinearAlgebra = "37e2e46d-f89d-539d-b4ee-838fcccc9c8e"
 MKL = "33e6dc65-8f57-5167-99aa-e5a354878fb2"
 NewickTree = "b0a14db8-6308-4ebc-8917-f72cd81f5094"
 Optim = "429524aa-4258-5aef-a3af-852621145aeb"
+PrecompileTools = "aea7be01-6a6a-4083-8856-8a6e6704d82a"
 Random = "9a3f8284-a2c9-5f02-9a11-845980a1fd5c"
 TOML = "fa267f1f-6049-4f14-aa54-33bafae1ed76"
 
@@ -18,6 +19,7 @@ IntervalSets = "0.7"
 MKL = "0.9"
 NewickTree = "0.4"
 Optim = "2"
+PrecompileTools = "1.4.0"
 julia = "1"
 
 [extras]

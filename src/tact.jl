@@ -29,6 +29,7 @@ include("report.jl")
 include("placement.jl")
 include("check.jl")
 include("config.jl")
+include("precompile.jl")
 
 export CompactTree
 export normalize_label, name_key, clean_name, written_name, spelling_clashes
