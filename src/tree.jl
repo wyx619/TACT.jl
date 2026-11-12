@@ -19,12 +19,19 @@ All nodes strictly below `node` (optionally including `node` itself), in
 preorder. Used by graft/lock operations, which walk the edges of a subtree.
 """
 function descendant_nodes(tree::CompactTree, node::Int32; include_self::Bool=false)
+    children = tree.children
     result = Int32[]
-    stack = copy(tree.children[Int(node)])
+    sizehint!(result, 16)
+    stack = Int32[]
+    @inbounds for c in children[Int(node)]
+        push!(stack, c)
+    end
     while !isempty(stack)
         n = pop!(stack)
         push!(result, n)
-        append!(stack, tree.children[Int(n)])
+        @inbounds for c in children[Int(n)]
+            push!(stack, c)
+        end
     end
     include_self && pushfirst!(result, node)
     return result
@@ -33,10 +40,30 @@ end
 """
     get_leaf_ids(tree, node) -> Vector{Int32}
 
-Tip node ids below `node` (including `node` when it is itself a tip).
+Tip node ids below `node` (including `node` when it is itself a tip). Internal
+nodes are not collected, so the result is usually much smaller than the subtree.
 """
-get_leaf_ids(tree::CompactTree, node::Int32) =
-    [d for d in descendant_nodes(tree, node; include_self=true) if tree.is_tip[Int(d)]]
+function get_leaf_ids(tree::CompactTree, node::Int32)
+    is_tip = tree.is_tip
+    children = tree.children
+    @inbounds is_tip[Int(node)] && return Int32[node]
+    result = Int32[]
+    stack = Int32[]
+    @inbounds for c in children[Int(node)]
+        push!(stack, c)
+    end
+    while !isempty(stack)
+        n = pop!(stack)
+        @inbounds if is_tip[Int(n)]
+            push!(result, n)
+        else
+            for c in children[Int(n)]
+                push!(stack, c)
+            end
+        end
+    end
+    return result
+end
 
 """
     get_tip_labels(tree, node) -> Set{String}
@@ -46,34 +73,56 @@ Tip labels below `node`.
 get_tip_labels(tree::CompactTree, node::Int32) =
     Set(tree.node_labels[Int(i)] for i in get_leaf_ids(tree, node))
 
+# Steps from the root to `node`; allocation-free.
+function _node_depth(tree::CompactTree, node::Int32)
+    parent = tree.parent_of_node
+    d = 0
+    n = node
+    @inbounds while n != 0
+        d += 1
+        n = parent[Int(n)]
+    end
+    return d - 1  # the root contributes no edge
+end
+
+# Deepest common ancestor of two nodes, climbing the deeper one first.
+function _lca_pair(tree::CompactTree, a::Int32, b::Int32)
+    parent = tree.parent_of_node
+    da = _node_depth(tree, a)
+    db = _node_depth(tree, b)
+    @inbounds while da > db
+        a = parent[Int(a)]
+        da -= 1
+    end
+    @inbounds while db > da
+        b = parent[Int(b)]
+        db -= 1
+    end
+    @inbounds while a != b
+        a = parent[Int(a)]
+        b = parent[Int(b)]
+    end
+    return a
+end
+
 """
     mrca(tree, tip_ids) -> Int32
 
-Deepest common ancestor of a set of tip ids, found by intersecting their
-root paths. Replaces DendroPy's `mrca(leafset_bitmask=...)`.
+Deepest common ancestor of a set of node ids, computed by pairwise climbing.
+Replaces DendroPy's `mrca(leafset_bitmask=...)`.
 """
 function mrca(tree::CompactTree, tip_ids)
-    isempty(tip_ids) && throw(ArgumentError("mrca: empty tip set"))
-    path = Int32[]
-    n = Int32(first(tip_ids))
-    while n != 0
-        push!(path, n)
-        n = tree.parent_of_node[Int(n)]
+    it = iterate(tip_ids)
+    it === nothing && throw(ArgumentError("mrca: empty tip set"))
+    node, state = it
+    current = Int32(node)
+    while true
+        nxt = iterate(tip_ids, state)
+        nxt === nothing && break
+        current = _lca_pair(tree, current, Int32(nxt[1]))
+        state = nxt[2]
     end
-    common = Set(path)
-    for id in Iterators.drop(tip_ids, 1)
-        seen = Set{Int32}()
-        n = Int32(id)
-        while n != 0
-            push!(seen, n)
-            n = tree.parent_of_node[Int(n)]
-        end
-        intersect!(common, seen)
-    end
-    for n in path
-        n in common && return n
-    end
-    return tree.root
+    return current
 end
 
 """
@@ -82,8 +131,27 @@ end
 Whether every tip below `node` is contained in `labels`.
 """
 function is_monophyletic(tree::CompactTree, node::Int32, labels)
-    target = Set(String.(labels))
-    return issubset(get_tip_labels(tree, node), target)
+    target = labels isa Set{String} ? labels : Set{String}(String.(labels))
+    is_tip = tree.is_tip
+    node_labels = tree.node_labels
+    children = tree.children
+    @inbounds is_tip[Int(node)] &&
+        return node_labels[Int(node)] in target
+    stack = Int32[]
+    @inbounds for c in children[Int(node)]
+        push!(stack, c)
+    end
+    while !isempty(stack)
+        n = pop!(stack)
+        @inbounds if is_tip[Int(n)]
+            node_labels[Int(n)] in target || return false
+        else
+            for c in children[Int(n)]
+                push!(stack, c)
+            end
+        end
+    end
+    return true
 end
 
 """
@@ -116,9 +184,26 @@ only used by the `check`/TOML-config commands); we reproduce it here for
 fidelity. Feeds `optim_bd` / `optim_yule` and `get_new_times`.
 """
 function get_ages(tree::CompactTree, node::Int32; include_root::Bool=false)
+    is_tip = tree.is_tip
+    children = tree.children
+    age = tree.age
     ages = Float64[]
-    for d in descendant_nodes(tree, node; include_self=true)
-        tree.is_tip[Int(d)] || push!(ages, tree.age[Int(d)])
+    sizehint!(ages, 16)
+    @inbounds is_tip[Int(node)] || push!(ages, age[Int(node)])
+    stack = Int32[]
+    @inbounds for c in children[Int(node)]
+        push!(stack, c)
+    end
+    while !isempty(stack)
+        n = pop!(stack)
+        @inbounds if is_tip[Int(n)]
+            continue
+        else
+            push!(ages, age[Int(n)])
+            for c in children[Int(n)]
+                push!(stack, c)
+            end
+        end
     end
     include_root && push!(ages, tree.age[Int(node)])
     sort!(ages; rev=true)
@@ -131,9 +216,22 @@ end
 Whether every internal node at or below `node` has exactly two children.
 """
 function is_binary(tree::CompactTree, node::Int32)
-    for d in descendant_nodes(tree, node; include_self=true)
-        tree.is_tip[Int(d)] && continue
-        length(tree.children[Int(d)]) == 2 || return false
+    is_tip = tree.is_tip
+    children = tree.children
+    @inbounds is_tip[Int(node)] && return true
+    @inbounds length(children[Int(node)]) == 2 || return false
+    stack = Int32[]
+    @inbounds for c in children[Int(node)]
+        push!(stack, c)
+    end
+    while !isempty(stack)
+        n = pop!(stack)
+        @inbounds if !is_tip[Int(n)]
+            length(children[Int(n)]) == 2 || return false
+            for c in children[Int(n)]
+                push!(stack, c)
+            end
+        end
     end
     return true
 end
@@ -145,10 +243,22 @@ Ids of edges below `node` whose length is at most `threshold`.
 """
 function get_short_branches(tree::CompactTree, node::Int32; threshold::Float64=0.001)
     result = Int32[]
-    for d in descendant_nodes(tree, node)
-        e = tree.edge_of_child[Int(d)]
-        e == 0 && continue
-        tree.edge_length[Int(e)] <= threshold && push!(result, e)
+    children = tree.children
+    edge_of_child = tree.edge_of_child
+    edge_length = tree.edge_length
+    stack = Int32[]
+    @inbounds for c in children[Int(node)]
+        push!(stack, c)
+    end
+    while !isempty(stack)
+        n = pop!(stack)
+        @inbounds begin
+            e = edge_of_child[Int(n)]
+            e != 0 && edge_length[Int(e)] <= threshold && push!(result, e)
+            for c in children[Int(n)]
+                push!(stack, c)
+            end
+        end
     end
     return result
 end
@@ -163,19 +273,35 @@ matching upstream `portion.Interval.atomic`.
 """
 function get_age_intervals(tree::CompactTree, node::Int32)
     ranges = Tuple{Float64, Float64}[]
-    for d in descendant_nodes(tree, node)
-        e = tree.edge_of_child[Int(d)]
-        e == 0 && continue
-        tree.edge_locked[Int(e)] && continue
-        c = tree.child_of_edge[Int(e)]
-        p = tree.parent_of_edge[Int(e)]
-        lo, hi = tree.age[Int(c)], tree.age[Int(p)]
-        lo <= hi && push!(ranges, (lo, hi))
+    children = tree.children
+    edge_of_child = tree.edge_of_child
+    edge_locked = tree.edge_locked
+    child_of_edge = tree.child_of_edge
+    parent_of_edge = tree.parent_of_edge
+    age = tree.age
+    stack = Int32[]
+    @inbounds for c in children[Int(node)]
+        push!(stack, c)
+    end
+    while !isempty(stack)
+        n = pop!(stack)
+        @inbounds begin
+            e = edge_of_child[Int(n)]
+            if e != 0 && !edge_locked[Int(e)]
+                lo = age[Int(child_of_edge[Int(e)])]
+                hi = age[Int(parent_of_edge[Int(e)])]
+                lo <= hi && push!(ranges, (lo, hi))
+            end
+            for c in children[Int(n)]
+                push!(stack, c)
+            end
+        end
     end
     isempty(ranges) && return nothing
     sort!(ranges; by=first)
     lo, hi = ranges[1]
-    for (l, h) in Iterators.drop(ranges, 1)
+    @inbounds for k in 2:length(ranges)
+        l, h = ranges[k]
         l <= hi || throw(DisjointConstraintError(
             "Constraint on node $node implies disjoint age interval"))
         hi = max(hi, h)
@@ -202,13 +328,28 @@ later grafts cannot attach there. With `stem=true`, also toggle `node`'s own
 parent edge. This is the upstream `lock_clade` / `unlock_clade` pair.
 """
 function lock_clade!(tree::CompactTree, node::Int32; stem::Bool=false, locked::Bool=true)
-    for d in descendant_nodes(tree, node)
-        e = tree.edge_of_child[Int(d)]
-        e == 0 || (tree.edge_locked[Int(e)] = locked)
+    children = tree.children
+    edge_of_child = tree.edge_of_child
+    edge_locked = tree.edge_locked
+    stack = Int32[]
+    @inbounds for c in children[Int(node)]
+        push!(stack, c)
+    end
+    while !isempty(stack)
+        n = pop!(stack)
+        @inbounds begin
+            e = edge_of_child[Int(n)]
+            e != 0 && (edge_locked[Int(e)] = locked)
+            for c in children[Int(n)]
+                push!(stack, c)
+            end
+        end
     end
     if stem
-        e = tree.edge_of_child[Int(node)]
-        e == 0 || (tree.edge_locked[Int(e)] = locked)
+        @inbounds begin
+            e = edge_of_child[Int(node)]
+            e != 0 && (edge_locked[Int(e)] = locked)
+        end
     end
     return tree
 end
@@ -227,10 +368,22 @@ unlock_clade!(tree::CompactTree, node::Int32; stem::Bool=false) =
 Whether every edge below `node` is locked.
 """
 function is_fully_locked(tree::CompactTree, node::Int32)
-    for d in descendant_nodes(tree, node)
-        e = tree.edge_of_child[Int(d)]
-        e == 0 && continue
-        tree.edge_locked[Int(e)] || return false
+    children = tree.children
+    edge_of_child = tree.edge_of_child
+    edge_locked = tree.edge_locked
+    stack = Int32[]
+    @inbounds for c in children[Int(node)]
+        push!(stack, c)
+    end
+    while !isempty(stack)
+        n = pop!(stack)
+        @inbounds begin
+            e = edge_of_child[Int(n)]
+            e != 0 && !edge_locked[Int(e)] && return false
+            for c in children[Int(n)]
+                push!(stack, c)
+            end
+        end
     end
     return true
 end
@@ -251,23 +404,36 @@ node itself when it was attached above `recipient`, otherwise `recipient`.
 function graft!(tree::CompactTree, recipient::Int32, graft_age::Float64,
                 leaf_label::AbstractString; stem::Bool=false,
                 rng::AbstractRNG=Random.default_rng(), creation_method::String="")
-    candidates = Int32[]
-    for d in descendant_nodes(tree, recipient)
-        e = tree.edge_of_child[Int(d)]
-        e == 0 || push!(candidates, e)
-    end
-    stem_edge = tree.edge_of_child[Int(recipient)]
-    if stem && stem_edge != 0
-        push!(candidates, stem_edge)
-    end
+    children = tree.children
+    edge_of_child = tree.edge_of_child
+    edge_locked = tree.edge_locked
+    child_of_edge = tree.child_of_edge
+    parent_of_edge = tree.parent_of_edge
+    age = tree.age
 
     eligible = Int32[]
-    for e in candidates
-        tree.edge_locked[Int(e)] && continue
-        c = tree.child_of_edge[Int(e)]
-        p = tree.parent_of_edge[Int(e)]
-        if tree.age[Int(c)] <= graft_age <= tree.age[Int(p)]
-            push!(eligible, e)
+    stack = Int32[]
+    @inbounds for c in children[Int(recipient)]
+        push!(stack, c)
+    end
+    @inbounds while !isempty(stack)
+        n = pop!(stack)
+        e = edge_of_child[Int(n)]
+        if e != 0 && !edge_locked[Int(e)]
+            c = child_of_edge[Int(e)]
+            p = parent_of_edge[Int(e)]
+            age[Int(c)] <= graft_age <= age[Int(p)] && push!(eligible, e)
+        end
+        for c in children[Int(n)]
+            push!(stack, c)
+        end
+    end
+    stem_edge = edge_of_child[Int(recipient)]
+    if stem && stem_edge != 0 && @inbounds(!edge_locked[Int(stem_edge)])
+        @inbounds begin
+            c = child_of_edge[Int(stem_edge)]
+            p = parent_of_edge[Int(stem_edge)]
+            age[Int(c)] <= graft_age <= age[Int(p)] && push!(eligible, stem_edge)
         end
     end
     isempty(eligible) && throw(ArgumentError(
@@ -314,6 +480,7 @@ function graft!(tree::CompactTree, recipient::Int32, graft_age::Float64,
 
     recompute_index!(tree; update_tip_index=false)
     tree.tipname_to_id[name_key(leaf_label)] = l
+    tree.tip_label_to_id[String(leaf_label)] = l
     return attached_above ? g : recipient
 end
 

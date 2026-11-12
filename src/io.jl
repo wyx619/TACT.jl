@@ -60,6 +60,10 @@ mutable struct CompactTree
     tip_ids::Vector{Int32}
     tipname_to_id::Dict{String, Int32}
     tip_labels::Vector{String}
+    # Exact-spelling lookup, filled alongside `tipname_to_id`. Most callers pass
+    # labels that are already spelled exactly like the tree's, which avoids
+    # recomputing `name_key` on every query.
+    tip_label_to_id::Dict{String, Int32}
 end
 
 # Separator runs in taxon labels: whitespace, underscores and the
@@ -73,7 +77,16 @@ Collapse separator runs to single spaces and trim, mirroring the upstream
 `clean_name` helper. Quoted Newick labels arrive here already unquoted.
 """
 function normalize_label(label::AbstractString)
-    return String(strip(replace(String(label), _LABEL_SEPARATORS => " ")))
+    s = String(label)
+    # Fast path: most labels contain no separators at all, so the regex replace
+    # (and the resulting allocation) can be skipped entirely.
+    for c in s
+        if c == ' ' || c == '_' || c == '\t' || c == '\n' || c == '\r' ||
+           c == '\u00a0'
+            return String(strip(replace(s, _LABEL_SEPARATORS => " ")))
+        end
+    end
+    return s
 end
 
 """
@@ -82,7 +95,12 @@ end
 Case-insensitive key shared by every spelling of a taxon label. Mirrors the
 upstream `name_key`; used for `tipname_to_id` lookups.
 """
-name_key(label::AbstractString) = lowercase(normalize_label(label))
+function name_key(label::AbstractString)
+    s = normalize_label(label)
+    # `lowercase` allocates only when something actually changes.
+    low = lowercase(s)
+    return low
+end
 
 @inline _is_ws(c::UInt8) = c == 0x20 || c == 0x09 || c == 0x0a || c == 0x0d
 
@@ -236,7 +254,7 @@ function _build_compact_tree(
         parent_of_edge, child_of_edge, edge_length, edge_locked, edge_of_child,
         Float64[], Float64[], 0.0,
         Int32[], Int32[], Int32[], Int32[],
-        Dict{String, Int32}(), String[],
+        Dict{String, Int32}(), String[], Dict{String, Int32}(),
     )
     recompute_index!(tree)
     return tree
@@ -255,67 +273,88 @@ it and then add only the one new tip, since existing labels never change.
 """
 function recompute_index!(tree::CompactTree; update_tip_index::Bool=true)
     n = tree.nnodes
-    dist = zeros(Float64, n)
-    visited = falses(n)
-    stack = Int32[tree.root]
-    while !isempty(stack)
-        node = pop!(stack)
-        i = Int(node)
-        visited[i] && continue
-        visited[i] = true
-        for child in tree.children[i]
-            j = Int(child)
-            bl = tree.node_edge_length[j]
-            dist[j] = dist[i] + (isnan(bl) ? 0.0 : bl)
-            push!(stack, child)
-        end
-    end
-    all(visited) || throw(ArgumentError("CompactTree has nodes unreachable from the root"))
+    children = tree.children
+    edge_len = tree.node_edge_length
+    is_tip = tree.is_tip
+    node_labels = tree.node_labels
 
-    tree.dist_from_root = dist
-
-    pre = Int32[]
-    post = Int32[]
-    post_internal = Int32[]
-    walk = Tuple{Int32, Bool}[(tree.root, false)]
+    # Reuse the tree's own derived arrays as scratch buffers: repeated grafts
+    # then trigger no allocation at all.
+    dist = tree.dist_from_root
+    resize!(dist, n)
+    fill!(dist, 0.0)
+    pre = empty!(tree.preorder)
+    post = empty!(tree.postorder)
+    post_internal = empty!(tree.postorder_internal)
+    sizehint!(pre, n)
+    sizehint!(post, n)
+    sizehint!(post_internal, n)
+    # Positive ids enter a node, negative ids leave it; avoids tuple stacks.
+    walk = Int32[]
+    push!(walk, tree.root)
     while !isempty(walk)
-        node, leaving = pop!(walk)
-        if !leaving
-            push!(pre, node)
-            push!(walk, (node, true))
-            for child in Iterators.reverse(tree.children[Int(node)])
-                push!(walk, (child, false))
+        v = pop!(walk)
+        if v > 0
+            i = Int(v)
+            push!(pre, v)
+            push!(walk, -v)
+            di = dist[i]
+            @inbounds for k in length(children[i]):-1:1
+                child = children[i][k]
+                j = Int(child)
+                bl = edge_len[j]
+                dist[j] = di + (isnan(bl) ? 0.0 : bl)
+                push!(walk, child)
             end
         else
+            node = -v
             push!(post, node)
-            tree.is_tip[Int(node)] || push!(post_internal, node)
+            @inbounds is_tip[Int(node)] || push!(post_internal, node)
         end
     end
-    tree.preorder = pre
-    tree.postorder = post
-    tree.postorder_internal = post_internal
+    length(pre) == n ||
+        throw(ArgumentError("CompactTree has nodes unreachable from the root"))
 
     # Dated trees can differ slightly from ultrametricity. Match the upstream
     # maximum-descendant-age convention without changing the input lengths:
     # tips have age zero and an internal age is the longest path to a tip.
-    ages = zeros(Float64, n)
-    for node in post_internal
+    ages = tree.age
+    resize!(ages, n)
+    fill!(ages, 0.0)
+    @inbounds for node in post_internal
         i = Int(node)
-        ages[i] = maximum(ages[Int(child)] +
-                          (isnan(tree.node_edge_length[Int(child)]) ? 0.0 :
-                           tree.node_edge_length[Int(child)])
-                          for child in tree.children[i])
+        best = 0.0
+        for c in children[i]
+            j = Int(c)
+            bl = edge_len[j]
+            candidate = ages[j] + (isnan(bl) ? 0.0 : bl)
+            candidate > best && (best = candidate)
+        end
+        ages[i] = best
     end
-    tree.age = ages
     tree.tree_height = ages[Int(tree.root)]
 
-    tips = Int32[i for i in 1:n if tree.is_tip[i]]
-    tree.tip_ids = tips
-    tree.tip_labels = [tree.node_labels[Int(i)] for i in tips]
+    tips = empty!(tree.tip_ids)
+    sizehint!(tips, tree.ntips)
+    @inbounds for i in 1:n
+        is_tip[i] && push!(tips, Int32(i))
+    end
+    labels = empty!(tree.tip_labels)
+    sizehint!(labels, length(tips))
+    @inbounds for k in eachindex(tips)
+        push!(labels, node_labels[Int(tips[k])])
+    end
     if update_tip_index
-        empty!(tree.tipname_to_id)
-        for (k, label) in enumerate(tree.tip_labels)
-            tree.tipname_to_id[name_key(label)] = tips[k]
+        index = tree.tipname_to_id
+        exact = tree.tip_label_to_id
+        empty!(index)
+        empty!(exact)
+        sizehint!(index, length(tips))
+        sizehint!(exact, length(tips))
+        @inbounds for k in eachindex(tips)
+            label = labels[k]
+            index[name_key(label)] = tips[k]
+            exact[label] = tips[k]
         end
     end
     return tree
@@ -653,8 +692,13 @@ end
 """
     tip_id(tree, name) -> Union{Int32, Nothing}
 
-Look up a tip node id by label using the case/space-insensitive `name_key`.
-Returns `nothing` when the label is not a tip of this tree.
+Look up a tip node id by label. An exact-spelling hit is checked first (the
+common case inside placement, where labels come from the tree itself); otherwise
+the case/space-insensitive `name_key` is used. Returns `nothing` when the label
+is not a tip of this tree.
 """
-tip_id(tree::CompactTree, name::AbstractString) =
-    get(tree.tipname_to_id, name_key(name), nothing)
+function tip_id(tree::CompactTree, name::AbstractString)
+    exact = get(tree.tip_label_to_id, String(name), nothing)
+    exact !== nothing && return exact
+    return get(tree.tipname_to_id, name_key(name), nothing)
+end

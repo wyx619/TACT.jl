@@ -319,21 +319,36 @@ function graft_clade!(tree::CompactTree, recipient::Int32, times, species;
     n >= 1 || throw(ArgumentError("cannot build an empty clade"))
     graft_age = ages[1]
 
-    # Locate an eligible edge at the graft age (same rule as graft!).
-    candidates = Int32[]
-    for d in descendant_nodes(tree, recipient)
-        e = tree.edge_of_child[Int(d)]
-        e == 0 || push!(candidates, e)
-    end
-    stem_edge = tree.edge_of_child[Int(recipient)]
-    stem && stem_edge != 0 && push!(candidates, stem_edge)
+    # Locate an eligible edge at the graft age (same rule and order as graft!).
+    children_main = tree.children
+    edge_of_child = tree.edge_of_child
+    edge_locked = tree.edge_locked
+    child_of_edge = tree.child_of_edge
+    parent_of_edge = tree.parent_of_edge
+    age_main = tree.age
     eligible = Int32[]
-    for e in candidates
-        tree.edge_locked[Int(e)] && continue
-        c = tree.child_of_edge[Int(e)]
-        p = tree.parent_of_edge[Int(e)]
-        if tree.age[Int(c)] <= graft_age <= tree.age[Int(p)]
-            push!(eligible, e)
+    scan = Int32[]
+    @inbounds for c in children_main[Int(recipient)]
+        push!(scan, c)
+    end
+    @inbounds while !isempty(scan)
+        desc = pop!(scan)
+        e = edge_of_child[Int(desc)]
+        if e != 0 && !edge_locked[Int(e)]
+            lo = age_main[Int(child_of_edge[Int(e)])]
+            hi = age_main[Int(parent_of_edge[Int(e)])]
+            lo <= graft_age <= hi && push!(eligible, e)
+        end
+        for c in children_main[Int(desc)]
+            push!(scan, c)
+        end
+    end
+    stem_edge = edge_of_child[Int(recipient)]
+    if stem && stem_edge != 0 && @inbounds(!edge_locked[Int(stem_edge)])
+        @inbounds begin
+            lo = age_main[Int(child_of_edge[Int(stem_edge)])]
+            hi = age_main[Int(parent_of_edge[Int(stem_edge)])]
+            lo <= graft_age <= hi && push!(eligible, stem_edge)
         end
     end
     isempty(eligible) && throw(ArgumentError(
@@ -349,18 +364,20 @@ function graft_clade!(tree::CompactTree, recipient::Int32, times, species;
     m = length(parent)
 
     # Which local edges are locked: those whose parent is the crown or below it.
-    crown_subtree = Set{Int32}()
+    in_crown = falses(m)
     if crown != 0
         stack = Int32[crown]
-        while !isempty(stack)
+        @inbounds while !isempty(stack)
             x = pop!(stack)
-            push!(crown_subtree, x)
-            append!(stack, children[Int(x)])
+            in_crown[Int(x)] = true
+            for c in children[Int(x)]
+                push!(stack, c)
+            end
         end
     end
     local_locked = falses(m)
-    for i in 2:m
-        local_locked[i] = parent[i] in crown_subtree
+    @inbounds for i in 2:m
+        local_locked[i] = in_crown[Int(parent[i])]
     end
 
     # Map every local node to a fresh main-tree node id, then append them all.
@@ -423,8 +440,11 @@ function graft_clade!(tree::CompactTree, recipient::Int32, times, species;
     recompute_index!(tree; update_tip_index=false)
     # Only the clade's own tips are new; existing labels are unchanged.
     for (k, tip) in enumerate(tree.tip_ids)
-        Int(tip) > first_new_node &&
-            (tree.tipname_to_id[name_key(tree.tip_labels[k])] = tip)
+        if Int(tip) > first_new_node
+            label = tree.tip_labels[k]
+            tree.tipname_to_id[name_key(label)] = tip
+            tree.tip_label_to_id[label] = tip
+        end
     end
     return attached_above ? g : recipient
 end
@@ -437,15 +457,24 @@ stable, human-readable shape. Cosmetic only; mirrors DendroPy `ladderize`.
 """
 function ladderize!(tree::CompactTree; ascending::Bool=true)
     counts = zeros(Int, tree.nnodes)
-    for node in tree.postorder
-        if tree.is_tip[Int(node)]
-            counts[Int(node)] = 1
+    is_tip = tree.is_tip
+    children = tree.children
+    @inbounds for node in tree.postorder
+        i = Int(node)
+        if is_tip[i]
+            counts[i] = 1
         else
-            counts[Int(node)] = sum(counts[Int(c)] for c in tree.children[Int(node)])
+            s = 0
+            for c in children[i]
+                s += counts[Int(c)]
+            end
+            counts[i] = s
         end
     end
-    for i in 1:tree.nnodes
-        sort!(tree.children[i]; by=c -> counts[Int(c)], rev=!ascending, alg=MergeSort)
+    @inbounds for i in 1:tree.nnodes
+        kids = children[i]
+        length(kids) > 1 &&
+            sort!(kids; by=c -> counts[Int(c)], rev=!ascending, alg=MergeSort)
     end
     recompute_index!(tree)
     return tree
@@ -458,17 +487,6 @@ end
 # ---------------------------------------------------------------------------
 # Main placement loop
 # ---------------------------------------------------------------------------
-
-"""Number of edges on the path from the root to `node` (upstream `level()`)."""
-function _node_depth(tree::CompactTree, node::Int32)
-    d = 0
-    p = tree.parent_of_node[Int(node)]
-    while p != 0
-        d += 1
-        p = tree.parent_of_node[Int(p)]
-    end
-    return d
-end
 
 """
     add_missing_taxa(tree, taxonomy, rates, min_ccp, report; rng) -> CompactTree

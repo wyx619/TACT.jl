@@ -362,30 +362,47 @@ function get_new_times(rng::AbstractRNG, ages::AbstractVector{<:Real}, birth::Re
     tmin = tyoung === nothing ? 0.0 : Float64(tyoung)
 
     sorted = sort(a; rev=true)
-    times = [tmax; [x for x in sorted if tmax >= x >= tmin]; tmin]
+    times = Float64[]
+    sizehint!(times, length(sorted) + 2)
+    push!(times, tmax)
+    @inbounds for x in sorted
+        tmax >= x >= tmin && push!(times, x)
+    end
+    push!(times, tmin)
+    n = length(times)
     only_new = Float64[]
     sizehint!(only_new, missing)
-    n = length(times)
+
+    # `times` never changes inside the loop, so both the integration values and
+    # the cumulative rank weights are computed once.
+    iv = Vector{Float64}(undef, n)
+    @inbounds for i in 1:n
+        iv[i] = intp1(times[i], birth, death)
+    end
+    cum = Float64[]
+    if n > 2
+        distr = Vector{Float64}(undef, n - 1)
+        @inbounds for i in 1:(n - 1)
+            distr[i] = i * (iv[i] - iv[i + 1])
+        end
+        dsum = sum(distr)
+        if isfinite(dsum) && dsum != 0.0
+            @inbounds distr ./= dsum
+            cum = cumsum(distr)
+        end
+    end
 
     while missing > 0
         addrank = 0
-        if n > 2
-            distr = Vector{Float64}(undef, n - 1)
-            @inbounds for i in 1:(n - 1)
-                distr[i] = i * (intp1(times[i], birth, death) - intp1(times[i + 1], birth, death))
-            end
-            dsum = sum(distr)
-            if isfinite(dsum) && dsum != 0.0
-                cum = cumsum(distr ./ dsum)
-                r = rand(rng)
-                idx = findfirst(>(r), cum)
-                addrank = (idx === nothing ? 0 : idx) - 1
-            end
+        if !isempty(cum)
+            r = rand(rng)
+            idx = findfirst(>(r), cum)
+            addrank = (idx === nothing ? 0 : idx) - 1
         end
 
         r = rand(rng)
-        delta = intp1(times[addrank + 1], birth, death) - intp1(times[addrank + 2], birth, death)
-        temp = delta == 0.0 ? 0.0 : intp1(times[addrank + 2], birth, death) / delta
+        @inbounds delta = iv[addrank + 1] - iv[addrank + 2]
+        @inbounds temp = delta == 0.0 ? 0.0 : iv[addrank + 2] / delta
         if birth != death && abs(birth - death) <= 1e-6 * abs(birth)
             z = (r + temp) * delta
             xnew = -log1p(-z * (birth - death) / (1 - z * death)) / (birth - death)
