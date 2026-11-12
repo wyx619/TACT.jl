@@ -6,6 +6,8 @@ using tact
 
 @testset "module" begin
     @test tact isa Module
+    @test BLAS.get_config().loaded_libs[1].libname |> lowercase |> s -> occursin("mkl", s)
+    @test BLAS.get_num_threads() == 1
 end
 
 @testset "io: parsing a dated backbone" begin
@@ -977,7 +979,7 @@ end
 # Carangaria golden-data baseline. The fixture lives in the upstream clone
 # (plan §8); the testset is skipped cleanly when it is not present so the
 # suite stays self-contained on other machines.
-const CARANGARIA_DIR = "E:/home/tact/examples"
+const CARANGARIA_DIR = normpath(joinpath(@__DIR__, "..", "examples"))
 if isfile(joinpath(CARANGARIA_DIR, "Carangaria.csv")) &&
    isfile(joinpath(CARANGARIA_DIR, "Carangaria.tre"))
     @testset "carangaria baseline (stage 5 golden data)" begin
@@ -1010,9 +1012,9 @@ if isfile(joinpath(CARANGARIA_DIR, "Carangaria.csv")) &&
     end
 end
 
-# Upstream fixtures from E:/home/tact/tests/data cover monophyly fallback,
-# intrusive clades, short branches, stem attachment and disjoint constraints.
-const UPSTREAM_DATA = "E:/home/tact/tests/data"
+# Upstream fixtures from tact/tests/data cover monophyly fallback, intrusive
+# clades, short branches, stem attachment and disjoint constraints.
+const UPSTREAM_DATA = joinpath(@__DIR__, "data")
 if isdir(UPSTREAM_DATA)
     @testset "upstream fixtures: placement invariants" begin
         for stem in ("stem2", "weirdness", "intrusion", "short_branch", "stem")
