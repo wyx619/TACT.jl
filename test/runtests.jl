@@ -127,6 +127,7 @@ end
     push!(g.children, Int32[])
     push!(g.is_tip, true)
     push!(g.node_labels, "D")
+    push!(g.node_creation_method, "")
     push!(g.node_edge_length, 2.0)
     push!(g.children[Int(g.root)], newid)
     push!(g.parent_of_edge, g.root)
@@ -145,6 +146,18 @@ end
     @test g.tip_labels == ["A", "B", "C", "D"]
     @test write_newick(g) == "((A:1.0,B:1.0):1.0,C:2.0,D:2.0);"
     @test !g.edge_locked[Int(g.edge_of_child[Int(newid)])]
+end
+
+@testset "NEXUS namespace and creation annotations" begin
+    tree = parse_newick("((B:1,A:1):1,C:2);")
+    tree.taxon_order = ["C", "B", "A", "D"]
+    graft!(tree, tip_id(tree, "A"), 0.5, "D"; stem=true,
+           rng=MersenneTwister(1), creation_method="fill_new_taxa")
+    nx = write_nexus(tree)
+    @test occursin("        C\n        B\n        A\n        D\n", nx)
+    @test count("[&creation_method=fill_new_taxa]", nx) == 2
+    @test !occursin("creation_method", write_newick(tree))
+    @test length(tree.node_creation_method) == tree.nnodes
 end
 
 @testset "io: edge cases" begin

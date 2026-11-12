@@ -250,7 +250,7 @@ node itself when it was attached above `recipient`, otherwise `recipient`.
 """
 function graft!(tree::CompactTree, recipient::Int32, graft_age::Float64,
                 leaf_label::AbstractString; stem::Bool=false,
-                rng::AbstractRNG=Random.default_rng())
+                rng::AbstractRNG=Random.default_rng(), creation_method::String="")
     candidates = Int32[]
     for d in descendant_nodes(tree, recipient)
         e = tree.edge_of_child[Int(d)]
@@ -284,6 +284,7 @@ function graft!(tree::CompactTree, recipient::Int32, graft_age::Float64,
     push!(tree.children, Int32[l, focal], Int32[])
     push!(tree.is_tip, false, true)
     push!(tree.node_labels, "", String(leaf_label))
+    push!(tree.node_creation_method, creation_method, creation_method)
     push!(tree.node_edge_length, tree.age[Int(seed)] - graft_age, graft_age)
     push!(tree.dist_from_root, 0.0, 0.0)
     push!(tree.age, graft_age, 0.0)
@@ -328,7 +329,7 @@ function fill_new_taxa!(tree::CompactTree, node::Int32, species, times;
     length(spp) == length(ts) || throw(ArgumentError(
         "species/times length mismatch: $(length(spp)) vs $(length(ts))"))
     for (sp, t) in zip(spp, ts)
-        node = graft!(tree, node, t, sp; stem=stem, rng=rng)
+        node = graft!(tree, node, t, sp; stem=stem, rng=rng, creation_method="fill_new_taxa")
     end
     return node
 end

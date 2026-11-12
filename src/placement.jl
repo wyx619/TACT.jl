@@ -392,6 +392,7 @@ function graft_clade!(tree::CompactTree, recipient::Int32, times, species;
         push!(tree.children, ch)
         push!(tree.is_tip, tip)
         push!(tree.node_labels, lab)
+        push!(tree.node_creation_method, "create_clade")
         push!(tree.node_edge_length, bl)
         push!(tree.dist_from_root, 0.0)
         push!(tree.age, 0.0)
@@ -478,6 +479,7 @@ by one onto eligible edges. Clades are locked once filled. Mirrors upstream
 function add_missing_taxa(tree::CompactTree, taxonomy::CompactTree, rates::Rates,
                           min_ccp::Float64, report::PlacementReport;
                           rng::AbstractRNG=Random.default_rng())
+    tree.taxon_order = unique(vcat(taxonomy.tip_labels, tree.taxon_order, tree.tip_labels))
     tree_tips = Set(tree.tip_labels)
     all_possible_tips = Set(taxonomy.tip_labels)
     full_clades = Set{String}()

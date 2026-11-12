@@ -40,6 +40,8 @@ mutable struct CompactTree
     is_tip::BitVector
     node_labels::Vector{String}
     node_edge_length::Vector{Float64}
+    node_creation_method::Vector{String}
+    taxon_order::Vector{String}
 
     # Edge-indexed state (core topology; stable ids).
     parent_of_edge::Vector{Int32}
@@ -230,6 +232,7 @@ function _build_compact_tree(
     tree = CompactTree(
         count(is_tip), nnodes, length(parent_of_edge), root,
         parent_of_node, children, is_tip, node_labels, node_edge_length,
+        fill("", nnodes), String[],
         parent_of_edge, child_of_edge, edge_length, edge_locked, edge_of_child,
         Float64[], Float64[], 0.0,
         Int32[], Int32[], Int32[], Int32[],
@@ -547,7 +550,7 @@ stack. Set `internal_labels=false` to omit taxonomic rank labels, and
 `cli_taxonomy.quote`, which also quotes underscores; see `_newick_label`).
 """
 function write_newick(tree::CompactTree; internal_labels::Bool=true,
-                      quote_underscores::Bool=false)
+                      quote_underscores::Bool=false, annotations::Bool=false)
     io = IOBuffer()
     # Events are node ids (emit a subtree) or literal strings (emit verbatim).
     events = Vector{Any}()
@@ -560,9 +563,15 @@ function write_newick(tree::CompactTree; internal_labels::Bool=true,
                 print(io, _newick_label(tree.node_labels[Int(node)];
                                         quote_underscores=quote_underscores))
                 print(io, _branch_length_string(tree, node))
+                if annotations && !isempty(tree.node_creation_method[Int(node)])
+                    print(io, "[&creation_method=", tree.node_creation_method[Int(node)], "]")
+                end
             else
                 kids = tree.children[Int(node)]
                 # Push in reverse so popping yields "(", children, ")", label, length.
+                if annotations && !isempty(tree.node_creation_method[Int(node)])
+                    push!(events, "[&creation_method=" * tree.node_creation_method[Int(node)] * "]")
+                end
                 push!(events, _branch_length_string(tree, node))
                 push!(events, internal_labels ?
                        _newick_label(tree.node_labels[Int(node)];
@@ -604,16 +613,17 @@ list, and a TREES block (`TREE 1 = [&R] ...`, one line per tree). A
 TRANSLATE block is not emitted — upstream does not write one either, so tip
 labels appear in full inside the tree strings.
 
-Labels are sorted (upstream uses its taxon-namespace registration order, an
-implementation detail); spellings are quoted exactly like the tree lines.
+Labels follow the stored taxon namespace order, then any remaining tips in
+registration order. Node creation annotations are included when available.
 """
 function write_nexus(trees::Union{CompactTree, AbstractVector{<:CompactTree}})
     list = trees isa CompactTree ? [trees] : trees
     all_labels = String[]
     for tree in list
+        append!(all_labels, tree.taxon_order)
         append!(all_labels, tree.tip_labels)
     end
-    labels = sort(unique(all_labels))
+    labels = unique(all_labels)
     io = IOBuffer()
     println(io, "#NEXUS")
     println(io)
@@ -628,7 +638,7 @@ function write_nexus(trees::Union{CompactTree, AbstractVector{<:CompactTree}})
     println(io)
     println(io, "BEGIN TREES;")
     for (k, tree) in enumerate(list)
-        println(io, "    TREE ", k, " = [&R] ", write_newick(tree))
+        println(io, "    TREE ", k, " = [&R] ", write_newick(tree; annotations=true))
     end
     println(io, "END;")
     println(io)
