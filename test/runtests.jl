@@ -8,6 +8,9 @@ using tact
     @test tact isa Module
     @test BLAS.get_config().loaded_libs[1].libname |> lowercase |> s -> occursin("mkl", s)
     @test BLAS.get_num_threads() == 1
+    @test DisjointConstraintError <: TactError
+    @test TaxonomyError <: TactError
+    @test TactError <: Exception
 end
 
 @testset "io: parsing a dated backbone" begin
@@ -1075,5 +1078,6 @@ if isdir(UPSTREAM_DATA)
         lock_clade!(tree, mrca(tree, Int32[tip_id(tree, s) for s in ("B1", "B2")]))
         lock_clade!(tree, mrca(tree, Int32[tip_id(tree, s) for s in ("C1", "C2")]))
         @test_throws DisjointConstraintError get_age_intervals(tree, tree.root)
+        @test_throws TactError get_age_intervals(tree, tree.root)
     end
 end

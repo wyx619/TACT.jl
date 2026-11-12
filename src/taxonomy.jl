@@ -12,7 +12,7 @@ Raised when a taxonomy CSV cannot be turned into a tree. Every problem in the
 file is collected before the error is thrown; `showerror` lists the first
 `MAX_PROBLEMS` and counts the remainder.
 """
-struct TaxonomyError <: Exception
+struct TaxonomyError <: TactError
     problems::Vector{String}
 end
 

@@ -10,6 +10,15 @@ function __init__()
     return nothing
 end
 
+"""
+    TactError
+
+Abstract base type for errors raised by tact, mirroring upstream `TactError`.
+Catch this to handle every library-specific failure in one place; input
+validation failures still throw `ArgumentError`.
+"""
+abstract type TactError <: Exception end
+
 include("io.jl")
 include("names.jl")
 include("taxonomy.jl")
@@ -27,7 +36,7 @@ export clean_tree_names!, adopt_names!
 export parse_newick, parse_newick_many, read_tree, read_trees, serialize_tree
 export write_newick, write_nexus
 export recompute_index!, tip_id
-export ROOT, Taxonomy, TaxonomyError, read_taxonomy, to_newick
+export TactError, ROOT, Taxonomy, TaxonomyError, read_taxonomy, to_newick
 export build_taxonomic_tree, taxonomy_changes
 export is_nexus, read_newick, check_binary, check_branch_lengths, check_ultrametric
 export node_depths, validate_tree_node_depths, validate_taxonomy_tree, validate_backbone

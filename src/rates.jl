@@ -107,20 +107,59 @@ end
 Negative log-likelihood of a constant-rate birth-death process conditioned on
 waiting times and incomplete sampling (Stadler 2009; TreePar::LikConstant).
 `vec` is `(birth, death)`, `rho` the sampling fraction, `t` the node ages.
-Ages are sorted descending internally; the caller's array is not modified.
+Ages are used in descending order; the caller's array is neither modified nor
+copy-sorted when it is already sorted, which is the case for every internal
+caller (they come from `get_ages`).
 """
 function lik_constant(vec::Tuple{<:Real, <:Real}, rho::Real, t::AbstractVector{<:Real};
                       root::Int=1, survival::Int=1, p1fun::Function=p1)
     l, m = Float64(vec[1]), Float64(vec[2])
     rho = Float64(rho)
-    sorted = sort(collect(Float64, t); rev=true)
-    isempty(sorted) && throw(ArgumentError("lik_constant: empty age vector"))
+    isempty(t) && throw(ArgumentError("lik_constant: empty age vector"))
+    sorted = issorted(t; rev=true) ? t : sort(collect(Float64, t); rev=true)
+    logl = log(l)
+    if p1fun === p1
+        return _lik_constant_p1(l, m, rho, sorted, root, survival)
+    end
     lik = (root + 1) * log(p1fun(sorted[1], l, m, rho))
     @inbounds for i in 2:length(sorted)
-        lik += log(l) + log(p1fun(sorted[i], l, m, rho))
+        lik += logl + log(p1fun(sorted[i], l, m, rho))
     end
     if survival == 1
         lik -= (root + 1) * log(1 - p0(sorted[1], l, m, rho))
+    end
+    return -lik
+end
+
+# Same likelihood as the generic loop above, with the terms shared by every age
+# hoisted out: `p1` recomputes `l - m`, `(l - m)^2`, `rho*l` and
+# `l*(1-rho) - m` on each call.
+#
+# A `@turbo` version of this loop was measured and rejected: it reassociates
+# floating point (relative differences ~1e-14, so results stop being
+# bit-reproducible) and, with the extra validation pass it needs, runs *slower*
+# than this scalar loop (45 ms vs 36 ms per `run_precalcs` on Carangaria).
+function _lik_constant_p1(l::Float64, m::Float64, rho::Float64,
+                          ages::AbstractVector{<:Real}, root::Int, survival::Int)
+    r = l - m
+    r2 = r * r
+    rhol = rho * l
+    b = l * (1 - rho) - m
+    c = rho * r2
+    @inline function p1fast(t)
+        e = exp(-r * t)
+        d = rhol + b * e
+        res = c * e / (d * d)
+        isfinite(res) || (res = Float64(p1_exact(t, l, m, rho)))
+        return res != 0.0 ? res : floatmin(Float64)
+    end
+    lik = (root + 1) * log(p1fast(ages[1]))
+    logl = log(l)
+    @inbounds for i in 2:length(ages)
+        lik += logl + log(p1fast(ages[i]))
+    end
+    if survival == 1
+        lik -= (root + 1) * log(1 - p0(ages[1], l, m, rho))
     end
     return -lik
 end
@@ -223,12 +262,14 @@ end
 # avoids subtracting nearly equal birth/death terms at the critical boundary.
 function _stable_bd_nll(birth::Float64, turnover::Float64, rho::Float64,
                         ages::Vector{Float64})
-    ts = sort(ages; rev=true)
+    ts = issorted(ages; rev=true) ? ages : sort(ages; rev=true)
     logden(t) = log(turnover * exp(-turnover * t) +
                     rho * birth * (-expm1(-turnover * t)))
+    constant = log(birth) + log(rho) + 2log(turnover)
     value = -2 * (log(turnover) - turnover * ts[1] - logden(ts[1]))
-    for t in @view ts[2:end]
-        value -= log(birth) + log(rho) + 2log(turnover) - turnover * t - 2logden(t)
+    @inbounds for i in 2:length(ts)
+        t = ts[i]
+        value -= constant - turnover * t - 2logden(t)
     end
     return value
 end

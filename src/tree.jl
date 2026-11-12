@@ -7,7 +7,7 @@ using IntervalSets
 Raised when the unlocked edges of a clade imply a disjoint set of valid graft
 ages. Mirrors upstream `tact.exceptions.DisjointConstraintError`.
 """
-struct DisjointConstraintError <: Exception
+struct DisjointConstraintError <: TactError
     msg::String
 end
 Base.showerror(io::IO, e::DisjointConstraintError) = print(io, e.msg)

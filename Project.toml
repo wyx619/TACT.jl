@@ -7,7 +7,6 @@ description = "TACT is a tool for stochastic polytomy resolution, and generates 
 [deps]
 IntervalSets = "8197267c-284f-5f27-9208-e0e47529a953"
 LinearAlgebra = "37e2e46d-f89d-539d-b4ee-838fcccc9c8e"
-LoopVectorization = "bdcacae8-1622-11e9-2a5c-532679323890"
 MKL = "33e6dc65-8f57-5167-99aa-e5a354878fb2"
 NewickTree = "b0a14db8-6308-4ebc-8917-f72cd81f5094"
 Optim = "429524aa-4258-5aef-a3af-852621145aeb"
@@ -16,7 +15,6 @@ TOML = "fa267f1f-6049-4f14-aa54-33bafae1ed76"
 
 [compat]
 IntervalSets = "0.7"
-LoopVectorization = "0.12"
 MKL = "0.9"
 NewickTree = "0.4"
 Optim = "2"
