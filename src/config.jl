@@ -170,6 +170,8 @@ place. This is the upstream `do_tact`: estimate rates on the MRCA of all
 included tips (including the root age for a lone singleton), lock the clade,
 re-open included edges, re-lock excluded edges, simulate branching times and
 graft each new species `"<name> tact <i>"` onto an eligible stem edge.
+For a singleton MRCA, the upstream rate estimator is retained and a warning
+identifies the uninformative branching data used to estimate the rates.
 """
 function do_tact!(tree::CompactTree, item::TactItem;
                   rng::AbstractRNG=Random.default_rng())
@@ -181,6 +183,9 @@ function do_tact!(tree::CompactTree, item::TactItem;
 
     extant_tips = length(get_leaf_ids(tree, mrca_node))
     should_include_root = extant_tips == 1 && length(item.include) == 1
+    if should_include_root
+        @warn "Singleton clade has no branching times; estimated birth/death rates are not identifiable" taxon=item.name
+    end
     sampfrac = extant_tips / (extant_tips + item.missing)
     birth, death = get_birth_death_rates(tree, mrca_node, sampfrac;
                                          include_root=should_include_root)

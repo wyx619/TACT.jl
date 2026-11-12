@@ -266,13 +266,7 @@ function recompute_index!(tree::CompactTree)
     end
     all(visited) || throw(ArgumentError("CompactTree has nodes unreachable from the root"))
 
-    height = 0.0
-    for i in 1:n
-        tree.is_tip[i] && (height = max(height, dist[i]))
-    end
     tree.dist_from_root = dist
-    tree.age = [height - d for d in dist]
-    tree.tree_height = height
 
     pre = Int32[]
     post = Int32[]
@@ -294,6 +288,20 @@ function recompute_index!(tree::CompactTree)
     tree.preorder = pre
     tree.postorder = post
     tree.postorder_internal = post_internal
+
+    # Dated trees can differ slightly from ultrametricity. Match the upstream
+    # maximum-descendant-age convention without changing the input lengths:
+    # tips have age zero and an internal age is the longest path to a tip.
+    ages = zeros(Float64, n)
+    for node in post_internal
+        i = Int(node)
+        ages[i] = maximum(ages[Int(child)] +
+                          (isnan(tree.node_edge_length[Int(child)]) ? 0.0 :
+                           tree.node_edge_length[Int(child)])
+                          for child in tree.children[i])
+    end
+    tree.age = ages
+    tree.tree_height = ages[Int(tree.root)]
 
     tips = Int32[i for i in 1:n if tree.is_tip[i]]
     tree.tip_ids = tips

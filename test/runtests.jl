@@ -18,7 +18,7 @@ end
     @test t.tip_labels == ["A", "B", "C"]
     @test t.tree_height ≈ 1.6
     @test t.dist_from_root ≈ [0.0, 0.2, 1.4, 1.6, 0.6]
-    @test t.age ≈ [1.6, 1.4, 0.2, 0.0, 1.0]
+    @test t.age ≈ [1.6, 1.4, 0.0, 0.0, 0.0]
     @test t.preorder == Int32[1, 2, 3, 4, 5]
     @test t.postorder == Int32[3, 4, 2, 5, 1]
     @test t.postorder_internal == Int32[2, 1]
@@ -93,6 +93,30 @@ end
     @test t2.tip_labels == t.tip_labels
     @test t2.node_labels[2] == "Carangidae"
     @test t2.dist_from_root ≈ t.dist_from_root
+end
+
+@testset "io: ages on nearly ultrametric trees" begin
+    t = parse_newick("((A:1,B:0.9999995)X:1,C:1.9999995);")
+    original = write_newick(t)
+    @test check_ultrametric(t) === t
+    @test all(iszero, t.age[Int.(t.tip_ids)])
+    x = only(i for i in t.postorder_internal if t.node_labels[Int(i)] == "X")
+    @test t.age[Int(x)] == 1.0
+    @test t.age[Int(t.root)] == 2.0
+    @test get_ages(t, tip_id(t, "B"); include_root=true) == [0.0]
+    @test write_newick(t) == original # no input branch lengths changed
+    recompute_index!(t)
+    @test write_newick(t) == original
+
+    # A graft into the slightly short branch remains correctly dated after
+    # repeated index rebuilding; untouched input edges are not rewritten.
+    graft!(t, tip_id(t, "B"), 0.5, "D"; stem=true, rng=MersenneTwister(1))
+    @test all(iszero, t.age[Int.(t.tip_ids)])
+    @test t.age[Int(t.root)] ≈ 2.0
+    @test t.node_edge_length[Int(tip_id(t, "A"))] == 1.0
+    @test t.node_edge_length[Int(tip_id(t, "B"))] ≈ 0.5
+    @test check_ultrametric(t) === t
+    @test is_binary(t, t.root)
 end
 
 # CompactTree is meant to be edited in place: append a node, then refresh.
@@ -317,6 +341,17 @@ end
                        [0.1, 0.1], [0.0, 0.0], [1.0, 1.0])
     @test isapprox(x[1], 0.5; atol=1e-3)
     @test isapprox(x[2], 0.3; atol=1e-3)
+    # Carangaria near-critical clades: the additional log-turnover solve
+    # improves on the original linear-parameter solution's likelihood.
+    for (ages, rho, max_nll) in (
+        ([10.923809, 9.877229, 0.021792], 1.0, 7.45922),
+        ([3.62907, 0.455323, 0.277564], 0.8, 4.12134),
+        ([39.574461, 13.76961, 7.008358, 5.592804, 3.364828,
+          2.89863, 1.999742, 1.518682, 0.698797, 0.354874], 11/12, 28.25941),
+    )
+        rates = optim_bd(ages, rho)
+        @test lik_constant(rates, rho, ages) < max_nll
+    end
 end
 
 @testset "rates: new branching times" begin
@@ -326,6 +361,27 @@ end
     @test issorted(t1; rev=true)
     @test all(isfinite, t1)
     @test all(0 <= x <= 3 for x in t1)
+
+    # Compare near-critical integration and inverse sampling with BigFloat.
+    b, d, t = 0.688972355, 0.688972354, 3.62907
+    exact_int = Float64(tact.intp1_exact(t, b, d))
+    @test isapprox(intp1(t, b, d), exact_int; rtol=1e-14)
+    u = rand(MersenneTwister(42))
+    B, D, T, U = BigFloat(b), BigFloat(d), BigFloat(t), BigFloat(u)
+    delta = (1 - exp(-(B - D) * T)) / (B - D * exp(-(B - D) * T))
+    expected = Float64(log((1 - U * delta * B) / (1 - U * delta * D)) / (D - B))
+    sampled = only(get_new_times(MersenneTwister(42), Float64[], b, d, 1; told=t))
+    @test isapprox(sampled, expected; rtol=1e-12, atol=1e-12)
+    ages_critical = [3.62907, 0.455323, 0.277564]
+    rho = 0.8
+    rb = BigFloat(rho)
+    nll_big = -2 * log(tact.p1_exact(ages_critical[1], b, d, rb) /
+                       (1 - tact.p0_exact(ages_critical[1], b, d, rb)))
+    for ti in ages_critical[2:end]
+        nll_big -= log(B * tact.p1_exact(ti, b, d, rb))
+    end
+    @test isapprox(tact._stable_bd_nll(b, b-d, rho, ages_critical),
+                   Float64(nll_big); atol=1e-12)
     t2 = get_new_times(MersenneTwister(42), ages, 0.5, 0.2, 20)
     @test t1 == t2
     t3 = get_new_times(MersenneTwister(7), ages, 0.5, 0.2, 20)
@@ -732,7 +788,7 @@ end
 @testset "config: lone singleton placement" begin
     backbone = read_newick("((A:1,B:1):1,C:2);")
     item = TactItem("A", 10, Any[TactConstraint(["A"], true)], Any[])
-    trees = run_config(backbone, [item]; replicates=1, seed=5)
+    trees = @test_logs (:warn, r"Singleton clade has no branching times") run_config(backbone, [item]; replicates=1, seed=5)
     tree = trees[1]
     newtips = [t for t in tree.tip_labels if occursin("tact", t)]
     @test length(newtips) == 10
@@ -745,7 +801,7 @@ end
     @test backbone.ntips == 3                  # input untouched
 
     # Deterministic in the seed.
-    t2 = run_config(backbone, [item]; replicates=1, seed=5)[1]
+    t2 = (@test_logs (:warn, r"Singleton clade has no branching times") run_config(backbone, [item]; replicates=1, seed=5))[1]
     @test write_newick(tree) == write_newick(t2)
 end
 
@@ -803,6 +859,11 @@ end
         @test isapprox(result[1], 0.5; atol=1e-3)
         @test isapprox(result[2], 0.3; atol=1e-3)
     end
+    # A basin away from the diagonal cannot be reached by diagonal-only starts.
+    off_diagonal(x) = x == [0.5, 0.5] ? error("force fallback") :
+        (sum(abs2, x .- [0.22, 0.78]) < 0.02 ? sum(abs2, x .- [0.22, 0.78]) : 2.0)
+    best = two_step_optim(off_diagonal, [0.5, 0.5], [0.0, 0.0], [1.0, 1.0]; restarts=4)
+    @test off_diagonal(best) < 1e-4
 end
 
 @testset "bounded replicate scheduler" begin

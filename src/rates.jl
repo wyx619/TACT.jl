@@ -90,6 +90,12 @@ Integration constant c_2 from equation A.2 of Cusimano et al. (2012), used for
 inverse-transform sampling of missing speciation times.
 """
 function intp1(t, l, m)
+    if l != m && abs(l - m) <= 1e-6 * abs(l)
+        # expm1 preserves the small difference when birth ≈ death.
+        u = -expm1(-(l - m) * t)
+        res = u / ((l - m) + m * u)
+        return isfinite(res) ? res : Float64(intp1_exact(t, l, m))
+    end
     e = exp(-(l - m) * t)
     res = (1 - e) / (l - m * e)
     return isfinite(res) ? res : Float64(intp1_exact(t, l, m))
@@ -137,8 +143,9 @@ end
 
 Minimise `func` over a box, first with L-BFGS-B (`Optim.Fminbox(LBFGS())`) from
 `x0` and, if that fails or returns a non-finite result, with a deterministic
-multi-start: Fminbox from `x0` plus `2 * restarts` grid points spread over the
-box, keeping the best finite minimiser.
+multi-start: Fminbox from `x0` plus a deterministic grid of interior points,
+keeping the best finite minimiser. For two parameters, `restarts` is the
+number of grid points per axis.
 
 Mirrors upstream `two_step_optim`, which falls back from
 `scipy.optimize.minimize` to `dual_annealing`. The stochastic global search is
@@ -172,16 +179,23 @@ function two_step_optim(func, x0::Vector{Float64}, lower::Vector{Float64},
         # Fall through to the deterministic multi-start.
     end
 
-    # Deterministic starting points: the clipped x0 plus a forward and a
-    # backward sweep over the box, so the result never depends on global RNG
-    # state, thread scheduling, or call order. Points are padded slightly
-    # inside the box because Fminbox refuses boundary starts.
+    # Deterministic starting points. A Cartesian grid is important in two
+    # dimensions: forward/reverse sweeps of the diagonal are the same points
+    # and cannot cover off-diagonal basins. Higher-dimensional callers use
+    # axis-wise starts to avoid exponential growth.
     starts = Vector{Vector{Float64}}()
     push!(starts, collect(clamp.(x0, lo, hi)))
-    for k in 1:restarts
-        frac = k / (restarts + 1)
-        push!(starts, lo .+ frac .* (hi .- lo))
-        push!(starts, lo .+ (1 - frac) .* (hi .- lo))
+    if length(x0) == 2
+        for i in 1:restarts, j in 1:restarts
+            frac = [i / (restarts + 1), j / (restarts + 1)]
+            push!(starts, lo .+ frac .* (hi .- lo))
+        end
+    else
+        for axis in eachindex(x0), k in 1:restarts
+            point = (lo .+ hi) ./ 2
+            point[axis] = lo[axis] + k / (restarts + 1) * (hi[axis] - lo[axis])
+            push!(starts, point)
+        end
     end
 
     best = nothing
@@ -205,11 +219,29 @@ function two_step_optim(func, x0::Vector{Float64}, lower::Vector{Float64},
     return best
 end
 
+# Negative log-likelihood in (birth, turnover) form. The factored denominator
+# avoids subtracting nearly equal birth/death terms at the critical boundary.
+function _stable_bd_nll(birth::Float64, turnover::Float64, rho::Float64,
+                        ages::Vector{Float64})
+    ts = sort(ages; rev=true)
+    logden(t) = log(turnover * exp(-turnover * t) +
+                    rho * birth * (-expm1(-turnover * t)))
+    value = -2 * (log(turnover) - turnover * ts[1] - logden(ts[1]))
+    for t in @view ts[2:end]
+        value -= log(birth) + log(rho) + 2log(turnover) - turnover * t - 2logden(t)
+    end
+    return value
+end
+
 """
     optim_bd(ages, sampling; min_bound=1e-9) -> (birth, death)
 
 Maximum-likelihood birth/death rates under a constant-rate birth-death model.
 Initial turnover comes from the Magallon-Sanderson crown estimator.
+For a near-critical solution (`death / birth > 0.99`), also optimize in
+log-turnover coordinates and retain the converged candidate with lower negative
+log-likelihood. A one-dimensional critical-boundary search uses a factored
+likelihood to improve precision near `birth ≈ death`.
 """
 function optim_bd(ages::AbstractVector{<:Real}, sampling::Real; min_bound::Float64=1e-9)
     a = collect(Float64, ages)
@@ -220,6 +252,46 @@ function optim_bd(ages::AbstractVector{<:Real}, sampling::Real; min_bound::Float
     x0 = [init_r, min_bound]
     objective = x -> lik_constant(get_bd(x[1], x[2]), sampling, a)
     result = two_step_optim(objective, x0, lower, upper)
+    if result[2] > 0.99
+        try
+            log_objective = x -> objective((exp(x[1]), x[2]))
+            log_lower = [log(lower[1]), lower[2]]
+            log_upper = [log(upper[1]), upper[2]]
+            log_start = [clamp(log(init_r), log_lower[1] + 1e-10,
+                               log_upper[1] - 1e-10), min_bound]
+            refined = Optim.optimize(log_objective, log_lower, log_upper, log_start,
+                                     Optim.Fminbox(Optim.LBFGS()))
+            x = Optim.minimizer(refined)
+            candidate = [exp(x[1]), x[2]]
+            if Optim.converged(refined) && all(isfinite, candidate) &&
+               isfinite(objective(candidate)) && objective(candidate) < objective(result)
+                result = candidate
+            end
+        catch
+            # Preserve the valid first-stage result if refinement fails.
+        end
+        try
+            # Along the permitted near-critical boundary, choose the smallest
+            # feasible turnover for each birth rate, then optimize birth.
+            boundary_r(b) = max(min_bound, b * min_bound * (1 + 1e-7))
+            boundary_loss(x) = begin
+                b = exp(x)
+                _stable_bd_nll(b, boundary_r(b), Float64(sampling), a)
+            end
+            bound = Optim.optimize(boundary_loss, log(min_bound),
+                                   log(100.0 / min_bound), Optim.Brent())
+            b = exp(Optim.minimizer(bound))
+            r = boundary_r(b)
+            current_birth, _ = get_bd(result[1], result[2])
+            current_loss = _stable_bd_nll(current_birth, result[1], Float64(sampling), a)
+            if Optim.converged(bound) && isfinite(Optim.minimum(bound)) &&
+               Optim.minimum(bound) < current_loss
+                return (b, b - r)
+            end
+        catch
+            # Keep the best interior estimate if the boundary search fails.
+        end
+    end
     return get_bd(result[1], result[2])
 end
 
@@ -283,8 +355,13 @@ function get_new_times(rng::AbstractRNG, ages::AbstractVector{<:Real}, birth::Re
         r = rand(rng)
         delta = intp1(times[addrank + 1], birth, death) - intp1(times[addrank + 2], birth, death)
         temp = delta == 0.0 ? 0.0 : intp1(times[addrank + 2], birth, death) / delta
-        xnew = 1 / (death - birth) *
-               log((1 - (r + temp) * delta * birth) / (1 - (r + temp) * delta * death))
+        if birth != death && abs(birth - death) <= 1e-6 * abs(birth)
+            z = (r + temp) * delta
+            xnew = -log1p(-z * (birth - death) / (1 - z * death)) / (birth - death)
+        else
+            xnew = 1 / (death - birth) *
+                   log((1 - (r + temp) * delta * birth) / (1 - (r + temp) * delta * death))
+        end
         push!(only_new, xnew)
         missing -= 1
     end
