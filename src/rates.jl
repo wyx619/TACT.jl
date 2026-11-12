@@ -251,7 +251,38 @@ function optim_bd(ages::AbstractVector{<:Real}, sampling::Real; min_bound::Float
     upper = [100.0, 1 - min_bound]
     x0 = [init_r, min_bound]
     objective = x -> lik_constant(get_bd(x[1], x[2]), sampling, a)
-    result = two_step_optim(objective, x0, lower, upper)
+    result = try
+        two_step_optim(objective, x0, lower, upper)
+    catch err
+        err isa ArgumentError || rethrow()
+        # Extremely large or small ages overflow the likelihood. The model is
+        # scale covariant, so solve in units of the oldest age and convert the
+        # rates back: nll(s·t, s·b, s·d) = nll(t, b, d) - (n-1)log(s).
+        scale = isfinite(maxage) && maxage > 0 && maxage != 1 ? maxage : 1.0
+        scaled = a ./ scale
+        scaled_init = max(1e-3,
+                          (log((length(scaled) + 1) / sampling) - log(2)) /
+                          maximum(scaled))
+        scaled_objective = x -> lik_constant(get_bd(x[1], x[2]), sampling, scaled)
+        try
+            solution = two_step_optim(scaled_objective, [scaled_init, min_bound],
+                                      lower, upper)
+            b, d = get_bd(solution[1], solution[2])
+            [b / scale, d / scale]
+        catch err2
+            err2 isa ArgumentError || rethrow()
+            # Guaranteed-feasible fallback: pure birth under the stable
+            # likelihood. Keeps a usable rate pair for pathological ages.
+            yule_loss(x) = begin
+                b0 = exp(x)
+                v = _stable_bd_nll(b0, b0, Float64(sampling), scaled)
+                isfinite(v) ? v : 1e300
+            end
+            bound = Optim.optimize(yule_loss, log(min_bound), log(1e12),
+                                   Optim.Brent())
+            [exp(Optim.minimizer(bound)) / scale, 0.0]
+        end
+    end
     if result[2] > 0.99
         try
             log_objective = x -> objective((exp(x[1]), x[2]))

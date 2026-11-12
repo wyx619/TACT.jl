@@ -877,6 +877,14 @@ end
         (sum(abs2, x .- [0.22, 0.78]) < 0.02 ? sum(abs2, x .- [0.22, 0.78]) : 2.0)
     best = two_step_optim(off_diagonal, [0.5, 0.5], [0.0, 0.0], [1.0, 1.0]; restarts=4)
     @test off_diagonal(best) < 1e-4
+
+    # Upstream hypothesis example with extreme ages must still produce a
+    # feasible birth-death pair.
+    extreme = [5e-324, 2.00001, 1.7976931348623157e308, 0.5, 655944740946.0,
+               626147432795.0, 0.3333333333333333, 8.881784197001251e-16,
+               8.881784197001251e-16]
+    eb, ed = optim_bd(extreme, 0.06298810337307759)
+    @test eb > 0 && ed >= 0 && eb > ed && ed / eb <= 1
 end
 
 @testset "bounded replicate scheduler" begin
@@ -999,5 +1007,58 @@ if isfile(joinpath(CARANGARIA_DIR, "Carangaria.csv")) &&
         add_replicate!(agg, 1, Placements(reports[1]))
         add_replicate!(agg, 2, Placements(reports[2]))
         @test agg.added == 2 * 642 && agg.trees == 2
+    end
+end
+
+# Upstream fixtures from E:/home/tact/tests/data cover monophyly fallback,
+# intrusive clades, short branches, stem attachment and disjoint constraints.
+const UPSTREAM_DATA = "E:/home/tact/tests/data"
+if isdir(UPSTREAM_DATA)
+    @testset "upstream fixtures: placement invariants" begin
+        for stem in ("stem2", "weirdness", "intrusion", "short_branch", "stem")
+            tax = validate_taxonomy_tree(joinpath(UPSTREAM_DATA, stem * ".taxonomy.tre"))
+            bb = read_newick(read(joinpath(UPSTREAM_DATA, stem * ".backbone.tre"), String))
+            validate_backbone(bb, tax)
+            rates = run_precalcs(tax, bb)
+            tree, report = make_replicate(bb, tax, rates, 0.8, 42)
+
+            @test tree.ntips == length(tax.tip_labels)
+            @test report.added == length(tax.tip_labels) - bb.ntips
+            @test is_binary(tree, tree.root)
+            @test check_ultrametric(tree) === tree
+
+            # Monophyletic clades that are monophyletic in the backbone stay
+            # monophyletic after placement (upstream test_monophyly).
+            for node in tax.postorder_internal
+                node == tax.root && continue
+                expected = Set(get_tip_labels(tax, node))
+                extant = intersect(expected, Set(bb.tip_labels))
+                isempty(extant) && continue
+                bnode = mrca(bb, Int32[tip_id(bb, s) for s in extant])
+                Set(get_tip_labels(bb, bnode)) == extant || continue
+                ids = Int32[tip_id(tree, s) for s in expected]
+                @test Set(get_tip_labels(tree, mrca(tree, ids))) == expected
+            end
+        end
+
+        # Upstream test_short_branch: at most 20 tips on edges below 0.1.
+        for stem in ("weirdness", "short_branch")
+            tax = validate_taxonomy_tree(joinpath(UPSTREAM_DATA, stem * ".taxonomy.tre"))
+            bb = read_newick(read(joinpath(UPSTREAM_DATA, stem * ".backbone.tre"), String))
+            rates = run_precalcs(tax, bb)
+            tree, _ = make_replicate(bb, tax, rates, 0.8, 42)
+            n_short = count(i -> tree.node_edge_length[Int(i)] < 0.1, tree.tip_ids)
+            @test n_short <= 20
+        end
+    end
+
+    @testset "upstream fixture: disjoint constraint" begin
+        tree = read_newick(read(joinpath(UPSTREAM_DATA, "disjoint.tre"), String))
+        lock_clade!(tree, tree.root)
+        unlock_clade!(tree, mrca(tree, Int32[tip_id(tree, s) for s in ("A1", "A2")]))
+        unlock_clade!(tree, mrca(tree, Int32[tip_id(tree, s) for s in ("B1", "B2", "C1", "C2")]))
+        lock_clade!(tree, mrca(tree, Int32[tip_id(tree, s) for s in ("B1", "B2")]))
+        lock_clade!(tree, mrca(tree, Int32[tip_id(tree, s) for s in ("C1", "C2")]))
+        @test_throws DisjointConstraintError get_age_intervals(tree, tree.root)
     end
 end
