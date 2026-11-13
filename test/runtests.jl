@@ -1003,6 +1003,11 @@ if isfile(joinpath(CARANGARIA_DIR, "Carangaria.csv")) &&
         rates = run_precalcs(tax, bb)
         @test length(rates) == 227
 
+        # Rate estimates must not depend on how many run concurrently.
+        rates1 = run_precalcs(tax, bb; cores=1)
+        @test rates1.order == rates.order
+        @test all(rates1[k] == rates[k] for k in rates.order)
+        @test_throws ArgumentError run_precalcs(tax, bb; cores=0)
         trees, reports = make_replicates(bb, tax, rates, 0.8, 42, 2; cores=2)
         @test all(t -> t.ntips == 1057, trees)
         @test all(r.added == 642 for r in reports)

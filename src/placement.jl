@@ -69,7 +69,8 @@ function get_birth_death_rates(tree::CompactTree, node::Int32, sampfrac::Float64
 end
 
 """
-    run_precalcs(taxonomy, backbone; min_ccp=0.8, yule=false) -> Rates
+    run_precalcs(taxonomy, backbone; min_ccp=0.8, yule=false,
+                 cores=Threads.nthreads()) -> Rates
 
 Estimate birth and death rates for every labelled taxonomic rank **before** any
 species are added. The root of the backbone supplies default rates for ranks
@@ -77,10 +78,16 @@ whose parent was not sampled. Mirrors upstream `run_precalcs` + `process_node`.
 
 Ranks too small or with a low crown capture probability inherit the parent's
 rates and record why in `Rate.source`.
+
+Whether a rank is estimated or inherits depends only on the trees, so the
+estimates run first, at most `min(cores, Threads.nthreads())` at a time, and
+the table is then assembled in taxonomy preorder. The result does not depend on
+`cores` or the number of Julia threads.
 """
 function run_precalcs(taxonomy::CompactTree, backbone::CompactTree;
-                      min_ccp::Float64=0.8, yule::Bool=false)
-    rates = Rates()
+                      min_ccp::Float64=0.8, yule::Bool=false,
+                      cores::Integer=Threads.nthreads())
+    cores >= 1 || throw(ArgumentError("cores must be >= 1"))
     backbone_tips = Set(backbone.tip_labels)
     all_possible_tips = Set(taxonomy.tip_labels)
 
@@ -97,87 +104,130 @@ function run_precalcs(taxonomy::CompactTree, backbone::CompactTree;
     end
     n_root_tips = length(get_leaf_ids(backbone, root_node))
     root_sampfrac = n_root_tips / max(length(all_possible_tips), 1)
-    root_birth, root_death = get_birth_death_rates(backbone, root_node, root_sampfrac;
-                                                   yule=yule)
+    root_ages = get_ages(backbone, root_node)
+    isempty(root_ages) && throw(ArgumentError(
+        "get_birth_death_rates: clade has no internal branching times"))
 
+    plans = _RankPlan[]
     for node in taxonomy.preorder
         node == taxonomy.root && continue
         taxonomy.is_tip[Int(node)] && continue
-        _process_node!(rates, taxonomy, backbone, backbone_tips, node,
-                       min_ccp, root_birth, root_death; yule=yule)
+        plan = _plan_rank(taxonomy, backbone, backbone_tips, node, min_ccp)
+        plan === nothing || push!(plans, plan)
+    end
+
+    # Task 1 is the backbone default; the rest are the estimated ranks.
+    tasks = [(root_ages, root_sampfrac)]
+    task_of = zeros(Int, length(plans))
+    for (k, p) in enumerate(plans)
+        isempty(p.reason) || continue
+        push!(tasks, (p.ages, p.sampfrac))
+        task_of[k] = length(tasks)
+    end
+    estimates = _estimate_all(tasks, yule, cores)
+
+    rates = Rates()
+    root_birth, root_death = estimates[1]
+    for (k, p) in enumerate(plans)
+        if isempty(p.reason)
+            b, d = estimates[task_of[k]]
+            record!(rates, p.taxon, Rate(b, d, p.ccp, "computed"))
+            continue
+        end
+        parent_node = taxonomy.parent_of_node[Int(p.node)]
+        parent_label = parent_node == 0 ? "" : taxonomy.node_labels[Int(parent_node)]
+        if !isempty(parent_label) && haskey(rates, parent_label)
+            pr = rates[parent_label]
+            birth, death, parent = pr.birth, pr.death, parent_label
+        else
+            birth, death, parent = root_birth, root_death, "ROOT"
+        end
+        record!(rates, p.taxon,
+                Rate(birth, death, p.ccp, "from $(written_name(parent)) ($(p.reason))"))
     end
     return rates
 end
 
-"""
-    _process_node!(rates, taxonomy, backbone, backbone_tips, taxon_node, ...)
+# What `run_precalcs` does with one labelled rank. `reason` is empty for a rank
+# whose rates are estimated from `ages`; otherwise the rank inherits its
+# parent's rates for that reason.
+struct _RankPlan
+    node::Int32
+    taxon::String
+    reason::String
+    ccp::Float64
+    ages::Vector{Float64}
+    sampfrac::Float64
+end
 
-Estimate the rates for one labelled internal taxonomy node. A rank is skipped
-(unsampled / not monophyletic / too small / low crown capture) by recording the
-parent's rates together with an explanatory `source` string.
+_inherit(node, taxon, reason, ccp=0.0) =
+    _RankPlan(node, taxon, reason, ccp, Float64[], 0.0)
+
 """
-function _process_node!(rates::Rates, taxonomy::CompactTree, backbone::CompactTree,
-                        backbone_tips::Set{String}, taxon_node::Int32,
-                        min_ccp::Float64, default_birth::Float64, default_death::Float64;
-                        yule::Bool=false)
+    _plan_rank(taxonomy, backbone, backbone_tips, taxon_node, min_ccp)
+        -> Union{_RankPlan, Nothing}
+
+Decide from the trees alone whether one labelled internal taxonomy node is
+estimated or skipped (unsampled / not monophyletic / too small / low crown
+capture). Returns `nothing` for nodes that get no row.
+"""
+function _plan_rank(taxonomy::CompactTree, backbone::CompactTree,
+                    backbone_tips::Set{String}, taxon_node::Int32, min_ccp::Float64)
     taxon = taxonomy.node_labels[Int(taxon_node)]
-    isempty(taxon) && return rates
-
-    parent_node = taxonomy.parent_of_node[Int(taxon_node)]
-    parent_label = parent_node == 0 ? "" : taxonomy.node_labels[Int(parent_node)]
-    if !isempty(parent_label) && haskey(rates, parent_label)
-        pr = rates[parent_label]
-        birth, death = pr.birth, pr.death
-        parent = parent_label
-    else
-        birth, death = default_birth, default_death
-        parent = "ROOT"
-    end
+    isempty(taxon) && return nothing
 
     species = get_tip_labels(taxonomy, taxon_node)
     extant_species = intersect(species, backbone_tips)
-    if isempty(extant_species)
-        record!(rates, taxon,
-                Rate(birth, death, 0.0, "from $(written_name(parent)) (unsampled)"))
-        return rates
-    end
+    isempty(extant_species) && return _inherit(taxon_node, taxon, "unsampled")
 
     ids = Int32[]
     for s in extant_species
         id = tip_id(backbone, s)
         id === nothing || push!(ids, id)
     end
-    isempty(ids) && return rates
+    isempty(ids) && return nothing
     mrca_node = mrca(backbone, ids)
     mrca_tips = get_tip_labels(backbone, mrca_node)
-    if !issubset(mrca_tips, species)
-        record!(rates, taxon,
-                Rate(birth, death, 0.0, "from $(written_name(parent)) (not monophyletic)"))
-        return rates
-    end
+    issubset(mrca_tips, species) || return _inherit(taxon_node, taxon, "not monophyletic")
 
     extant = length(mrca_tips)
     total = length(species)
-    if extant > total
-        record!(rates, taxon,
-                Rate(birth, death, 0.0, "from $(written_name(parent)) (extant exceeds total)"))
-        return rates
-    end
+    extant > total && return _inherit(taxon_node, taxon, "extant exceeds total")
     ccp = crown_capture_probability(total, extant)
     for (cond, reason) in ((total == 1, "singleton"),
                            (total == 2, "cherry"),
                            (ccp < min_ccp, "crown capture probability"))
-        if cond
-            record!(rates, taxon,
-                    Rate(birth, death, ccp, "from $(written_name(parent)) ($reason)"))
-            return rates
-        end
+        cond && return _inherit(taxon_node, taxon, reason, ccp)
     end
 
-    sampfrac = extant / total
-    b, d = get_birth_death_rates(backbone, mrca_node, sampfrac; yule=yule)
-    record!(rates, taxon, Rate(b, d, ccp, "computed"))
-    return rates
+    ages = get_ages(backbone, mrca_node)
+    isempty(ages) && throw(ArgumentError(
+        "get_birth_death_rates: clade has no internal branching times"))
+    return _RankPlan(taxon_node, taxon, "", ccp, ages, extant / total)
+end
+
+# Run every `(ages, sampfrac)` estimate on the bounded scheduler. Larger age
+# vectors are claimed first. A failure rethrows the error of the earliest task,
+# which is the one a sequential run would have raised.
+function _estimate_all(tasks::Vector{Tuple{Vector{Float64}, Float64}}, yule::Bool,
+                       cores::Integer)
+    n = length(tasks)
+    results = Vector{Tuple{Float64, Float64}}(undef, n)
+    errors = Vector{Any}(nothing, n)
+    claim = sortperm([length(t[1]) for t in tasks]; rev=true)
+    _run_replicates!(n, cores) do j
+        i = claim[j]
+        ages, sampfrac = tasks[i]
+        try
+            results[i] = yule ? optim_yule(ages, sampfrac) : optim_bd(ages, sampfrac)
+        catch err
+            errors[i] = err
+        end
+    end
+    for err in errors
+        err === nothing || throw(err)
+    end
+    return results
 end
 
 """
