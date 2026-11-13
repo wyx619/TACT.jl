@@ -74,8 +74,9 @@ reports are the basis for cross-language comparison.
   boundary search; extreme ages are solved in scaled units.
 - NEXUS output preserves the taxonomy's taxon registration order and
   `creation_method` annotations, but not every whitespace detail of DendroPy.
-- BLAS is pinned to MKL with one thread at package load, mirroring upstream
-  `_blas_threads.py`.
+- The package does not change the process-wide BLAS backend or thread count.
+  The optimiser only does 2-element vector operations, which BLAS never
+  threads.
 
 ## Tests
 

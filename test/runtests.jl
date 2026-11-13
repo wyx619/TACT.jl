@@ -6,8 +6,6 @@ using tact
 
 @testset "module" begin
     @test tact isa Module
-    @test BLAS.get_config().loaded_libs[1].libname |> lowercase |> s -> occursin("mkl", s)
-    @test BLAS.get_num_threads() == 1
     @test DisjointConstraintError <: TactError
     @test TaxonomyError <: TactError
     @test TactError <: Exception

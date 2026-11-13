@@ -1,15 +1,5 @@
 module tact
 
-using MKL
-using LinearAlgebra
-
-# Match upstream `_blas_threads.py`: one BLAS thread, set before any
-# linear-algebra work, so replicate threads never nest inside BLAS.
-function __init__()
-    BLAS.set_num_threads(1)
-    return nothing
-end
-
 """
     TactError
 
