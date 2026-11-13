@@ -4,8 +4,7 @@
 #
 # Ported from upstream `tact/cli_check_trees.py`. `analyze_taxon` reproduces the
 # 11-column row and `check_results` writes the CSV. Upstream parallelises this
-# over taxa with multiprocessing; here it is a plain loop, since Julia has no
-# GIL and stage 5 will add threading where it is actually needed.
+# over taxa with multiprocessing; here ranks run on Julia threads.
 
 """Columns of the check-results CSV (upstream `cli_check_trees.main`)."""
 const CHECK_FIELDS = (
@@ -121,7 +120,8 @@ function analyze_taxon(taxonomy::CompactTree, backbone::CompactTree,
 end
 
 """
-    check_results(simulated, backbone, taxonomy; output=nothing) -> Vector{Vector{Any}}
+    check_results(simulated, backbone, taxonomy; output=nothing,
+                  cores=Threads.nthreads()) -> Vector{Vector{Any}}
 
 Check every labelled internal rank of `taxonomy` against the `backbone` and a
 `simulated` tree, returning the data rows (without the header). When `output`
@@ -130,9 +130,15 @@ is a path or an `IO`, the CSV (header `CHECK_FIELDS` + rows) is written there.
 Tip labels are aligned to the taxonomy spelling with `adopt_names!` before the
 checks, as upstream does via its taxon namespace. With a multi-tree simulated
 file only the first tree is checked (upstream warns and does the same).
+
+Ranks are checked independently, at most `min(cores, Threads.nthreads())` at a
+time, and the rows are returned in taxonomy preorder. The result does not
+depend on `cores` or the number of Julia threads.
 """
 function check_results(simulated::CompactTree, backbone::CompactTree,
-                       taxonomy::CompactTree; output=nothing)
+                       taxonomy::CompactTree; output=nothing,
+                       cores::Integer=Threads.nthreads())
+    cores >= 1 || throw(ArgumentError("cores must be >= 1"))
     bb = deepcopy(backbone)
     st = deepcopy(simulated)
     tax = deepcopy(taxonomy)
@@ -141,11 +147,24 @@ function check_results(simulated::CompactTree, backbone::CompactTree,
     bb_tips = Set(bb.tip_labels)
     st_tips = Set(st.tip_labels)
 
+    nodes = Int32[node for node in tax.preorder
+                  if node != tax.root && !tax.is_tip[Int(node)]]
+    results = Vector{Union{Nothing, Vector{Any}}}(nothing, length(nodes))
+    # A failure rethrows the error of the earliest rank, which is the one a
+    # sequential run would have raised.
+    errors = Vector{Any}(nothing, length(nodes))
+    isempty(nodes) || _run_replicates!(length(nodes), cores) do i
+        try
+            results[i] = analyze_taxon(tax, bb, st, nodes[i], bb_tips, st_tips)
+        catch err
+            errors[i] = err
+        end
+    end
+    for err in errors
+        err === nothing || throw(err)
+    end
     rows = Vector{Vector{Any}}()
-    for node in tax.preorder
-        node == tax.root && continue
-        tax.is_tip[Int(node)] && continue
-        row = analyze_taxon(tax, bb, st, node, bb_tips, st_tips)
+    for row in results
         row === nothing || push!(rows, row)
     end
 
@@ -166,19 +185,21 @@ function _check_read_tree(path::AbstractString; first_only::Bool=false)
 end
 
 """
-    check_results(simulated_path, backbone_path, taxonomy_path; output=nothing)
+    check_results(simulated_path, backbone_path, taxonomy_path; output=nothing,
+                  cores=Threads.nthreads())
 
 Path-based convenience wrapper. A simulated file containing several trees is
 accepted but only its first tree is checked; a message is emitted when that
 happens (upstream behaviour).
 """
 function check_results(simulated_path::AbstractString, backbone_path::AbstractString,
-                       taxonomy_path::AbstractString; output=nothing)
+                       taxonomy_path::AbstractString; output=nothing,
+                       cores::Integer=Threads.nthreads())
     text = replace(String(read(simulated_path)), "\uFEFF" => "")
     ntrees = count_newick_trees(text)
     ntrees > 1 && @info "simulated file has $ntrees trees; checking only the first one"
     st = _check_read_tree(simulated_path; first_only=true)
     bb = _check_read_tree(backbone_path)
     tax = _check_read_tree(taxonomy_path)
-    return check_results(st, bb, tax; output=output)
+    return check_results(st, bb, tax; output=output, cores=cores)
 end

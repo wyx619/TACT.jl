@@ -1022,6 +1022,8 @@ if isfile(joinpath(CARANGARIA_DIR, "Carangaria.csv")) &&
         rows = check_results(trees[1], bb, tax)
         @test length(rows) == 227
         @test all(isempty(r[11]) for r in rows)
+        @test isequal(check_results(trees[1], bb, tax; cores=1), rows)
+        @test_throws ArgumentError check_results(trees[1], bb, tax; cores=0)
 
         # Multi-replicate placements CSV carries the replicate column.
         agg = PlacementReport(tax, bb.tip_labels; replicates=true)
