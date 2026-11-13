@@ -70,8 +70,9 @@ reports are the basis for cross-language comparison.
 - No CLI.
 - Different RNG derivation and optimiser: rate estimates and trees differ
   numerically; both implementations use maximum likelihood under the same model.
-- Near-critical estimates (`death/birth > 0.99`) use an extra log-scaled and
-  boundary search; extreme ages are solved in scaled units.
+- Near-critical estimates (`death/birth > 0.99`) take the best of the primary
+  solution, a profile-likelihood search and a boundary search; extreme ages
+  are solved in scaled units.
 - NEXUS output preserves the taxonomy's taxon registration order and
   `creation_method` annotations, but not every whitespace detail of DendroPy.
 - The package does not change the process-wide BLAS backend or thread count.

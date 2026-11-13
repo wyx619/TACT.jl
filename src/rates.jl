@@ -398,12 +398,120 @@ end
 
 Maximum-likelihood birth/death rates under a constant-rate birth-death model.
 Initial turnover comes from the Magallon-Sanderson crown estimator.
-For a near-critical solution (`death / birth > 0.99`), also optimize in
-log-turnover coordinates and retain the converged candidate with lower negative
-log-likelihood. A one-dimensional critical-boundary search uses a factored
-likelihood to improve precision near `birth ≈ death`.
+
+The primary solve is `Fminbox(LBFGS())` over (turnover, relative extinction)
+with an analytic gradient. An interior solution (`death / birth <= 0.99`) is
+returned as is. For a near-critical solution, or when the primary solve does
+not settle within 2,000 likelihood evaluations, the estimate
+is the best of the primary solution, a profile-likelihood search (nested Brent
+over relative extinction and turnover) and a one-dimensional search along the
+`birth ≈ death` boundary, all scored with a factored likelihood that stays
+accurate near the boundary. The barrier method spends tens of thousands of
+evaluations creeping towards that boundary; the one-dimensional searches reach
+it directly.
 """
 function optim_bd(ages::AbstractVector{<:Real}, sampling::Real; min_bound::Float64=1e-9)
+    a = collect(Float64, ages)
+    rho = Float64(sampling)
+    maxage = maximum(a)
+    init_r = maxage < 1e-6 ? 1e-3 : max(1e-3, (log((length(a) + 1) / rho) - log(2)) / maxage)
+    lower = [min_bound, 0.0]
+    upper = [100.0, 1 - min_bound]
+    scratch = Vector{Float64}(undef, length(a))
+    objective = x -> lik_constant(get_bd(x[1], x[2]), rho, a; scratch=scratch)
+    gradient = (G, x) -> _bd_gradient!(G, objective, x, rho, a)
+    primary = _primary_bd(objective, gradient, [init_r, min_bound], lower, upper)
+    primary !== nothing && primary[2] <= 0.99 && return get_bd(primary[1], primary[2])
+    best = _critical_bd(a, rho, primary, min_bound)
+    best === nothing || return best
+    return _optim_bd_full(a, sampling; min_bound=min_bound)
+end
+
+const _PRIMARY_EVAL_BUDGET = 2000
+struct _EvalBudget <: Exception end
+
+# The primary stage of `two_step_optim`, stopped after a fixed number of
+# likelihood evaluations. Returns `nothing` when it fails or runs out.
+function _primary_bd(objective, gradient, x0, lower, upper)
+    calls = Ref(0)
+    counted = x -> begin
+        (calls[] += 1) > _PRIMARY_EVAL_BUDGET && throw(_EvalBudget())
+        objective(x)
+    end
+    try
+        result = _fminbox(counted, gradient, lower, upper, x0)
+        candidate = Float64.(Optim.minimizer(result))
+        if Optim.converged(result) && all(isfinite, candidate) && isfinite(objective(candidate))
+            return candidate
+        end
+    catch err
+        err isa InterruptException && rethrow()
+    end
+    return nothing
+end
+
+_finite_or_huge(v) = isfinite(v) ? v : 1e300
+
+# Best near-critical estimate among the primary solution, a profile-likelihood
+# search and the critical-boundary search, or `nothing` if none is finite.
+function _critical_bd(a::Vector{Float64}, rho::Float64, primary, min_bound::Float64)
+    buf = Vector{Float64}(undef, length(a))
+    best_val = Inf
+    best = nothing
+    if primary !== nothing
+        b, d = get_bd(primary[1], primary[2])
+        v = _stable_bd_nll(b, primary[1], rho, a, buf)
+        if isfinite(v)
+            best_val, best = v, (b, d)
+        end
+    end
+    for search in (_profile_bd, _boundary_bd)
+        candidate = try
+            search(a, rho, min_bound, buf)
+        catch err
+            err isa InterruptException && rethrow()
+            nothing
+        end
+        candidate === nothing && continue
+        v, b, d = candidate
+        if isfinite(v) && v < best_val
+            best_val, best = v, (b, d)
+        end
+    end
+    return best
+end
+
+# Profile likelihood: for each relative extinction a = 1 - exp(-w), the best
+# turnover by Brent on log(r); then Brent over w. Covers the whole box.
+function _profile_bd(a::Vector{Float64}, rho::Float64, min_bound::Float64, buf)
+    amax = 1 - min_bound
+    function inner(w)
+        ext = min(-expm1(-w), amax)
+        loss(x) = (r = exp(x); _finite_or_huge(_stable_bd_nll(r / (1 - ext), r, rho, a, buf)))
+        res = Optim.optimize(loss, log(min_bound), log(100.0), Optim.Brent())
+        return Optim.minimum(res), exp(Optim.minimizer(res)), ext
+    end
+    outer = Optim.optimize(w -> inner(w)[1], 0.0, -log(min_bound), Optim.Brent())
+    v, r, ext = inner(Optim.minimizer(outer))
+    b = r / (1 - ext)
+    return v, b, b - r
+end
+
+# Along the permitted near-critical boundary, choose the smallest feasible
+# turnover for each birth rate, then optimize birth.
+function _boundary_bd(a::Vector{Float64}, rho::Float64, min_bound::Float64, buf)
+    boundary_r(b) = max(min_bound, b * min_bound * (1 + 1e-7))
+    loss(x) = (b = exp(x); _finite_or_huge(_stable_bd_nll(b, boundary_r(b), rho, a, buf)))
+    res = Optim.optimize(loss, log(min_bound), log(100.0 / min_bound), Optim.Brent())
+    Optim.converged(res) || return nothing
+    b = exp(Optim.minimizer(res))
+    return Optim.minimum(res), b, b - boundary_r(b)
+end
+
+# Full multi-stage estimator, used when the fast path finds no finite
+# estimate: multi-start fallback, rescaling of extreme ages, a log-turnover
+# refinement and the boundary search.
+function _optim_bd_full(ages::AbstractVector{<:Real}, sampling::Real; min_bound::Float64=1e-9)
     a = collect(Float64, ages)
     maxage = maximum(a)
     init_r = maxage < 1e-6 ? 1e-3 : max(1e-3, (log((length(a) + 1) / sampling) - log(2)) / maxage)

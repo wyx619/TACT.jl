@@ -370,8 +370,8 @@ end
                        [0.1, 0.1], [0.0, 0.0], [1.0, 1.0])
     @test isapprox(x[1], 0.5; atol=1e-3)
     @test isapprox(x[2], 0.3; atol=1e-3)
-    # Carangaria near-critical clades: the additional log-turnover solve
-    # improves on the original linear-parameter solution's likelihood.
+    # Carangaria near-critical clades: the near-critical searches improve on
+    # the original linear-parameter solution's likelihood.
     for (ages, rho, max_nll) in (
         ([10.923809, 9.877229, 0.021792], 1.0, 7.45922),
         ([3.62907, 0.455323, 0.277564], 0.8, 4.12134),
