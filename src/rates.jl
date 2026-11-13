@@ -194,6 +194,74 @@ function _lik_constant_p1(l::Float64, m::Float64, rho::Float64,
     survival == 1 && (lik -= (root + 1) * log(1 - p0(ages[1], l, m, rho)))
     return -lik
 end
+# Analytic gradient of `lik_constant(get_bd(r, a), rho, ages)` (root = 1,
+# survival = 1) with respect to turnover `r` and relative extinction `a`.
+# Optim's default finite differences cost four likelihood evaluations per
+# gradient and are inaccurate next to the `a -> 1` bound, where the Fminbox
+# line search then backtracks up to ~10^6 times for a 25-age clade.
+#
+# With D_i = rho*l + K*e_i, e_i = exp(-(l-m) t_i), K = l(1-rho) - m:
+#   dnll/dl = -(n-1)/l - 2n/r + t_1 + sum(t) + 2 sum(dD_i/dl / D_i)
+#   dnll/dm =  2n/r - t_1 - sum(t) + 2 sum(dD_i/dm / D_i)
+# and their sum reduces to -(n-1)/l + 2 rho sum((1 - e_i)/D_i).
+function _lik_constant_grad(r0::Float64, a::Float64, rho::Float64,
+                            ages::AbstractVector{<:Real})
+    l = r0 / (1 - a)
+    m = a * l
+    r = l - m
+    K = l * (1 - rho) - m
+    n = length(ages)
+    sl = 0.0
+    ssum = 0.0
+    tsum = 0.0
+    tmax = -Inf
+    @inbounds @simd for i in 1:n
+        t = Float64(ages[i])
+        e = exp(-r * t)
+        D = rho * l + K * e
+        sl += (rho + (1 - rho) * e - K * t * e) / D
+        ssum += -expm1(-r * t) / D
+        tsum += t
+        tmax = max(tmax, t)
+    end
+    gl = -(n - 1) / l - 2n / r + tmax + tsum + 2sl
+    gsum = -(n - 1) / l + 2rho * ssum
+    gm = gsum - gl
+    return ((gl + a * gm) / (1 - a), gsum * l / (1 - a))
+end
+
+# Gradient callback for `two_step_optim`: analytic when finite, otherwise
+# central differences with FiniteDiff's default step.
+function _bd_gradient!(G, objective, x, rho::Float64, ages::AbstractVector{<:Real})
+    gr, ga = _lik_constant_grad(Float64(x[1]), Float64(x[2]), rho, ages)
+    if isfinite(gr) && isfinite(ga)
+        G[1] = gr
+        G[2] = ga
+        return G
+    end
+    xp = collect(Float64, x)
+    for i in 1:2
+        h = cbrt(eps(Float64)) * max(1.0, abs(xp[i]))
+        xi = xp[i]
+        xp[i] = xi + h
+        fp = objective(xp)
+        xp[i] = xi - h
+        fm = objective(xp)
+        xp[i] = xi
+        G[i] = (fp - fm) / 2h
+    end
+    return G
+end
+
+# Fminbox(LBFGS) with an optional analytic gradient `grad!(G, x)`.
+function _fminbox(func, grad!, lower, upper, x0)
+    grad! === nothing &&
+        return Optim.optimize(func, lower, upper, x0, Optim.Fminbox(Optim.LBFGS()))
+    fg! = (G, x) -> (grad!(G, x); func(x))
+    od = Optim.OnceDifferentiable(func, grad!, fg!, x0)
+    return Optim.optimize(od, lower, upper, x0, Optim.Fminbox(Optim.LBFGS()))
+end
+
 """
     crown_capture_probability(n, k) -> Float64
 
@@ -214,7 +282,8 @@ Minimise `func` over a box, first with L-BFGS-B (`Optim.Fminbox(LBFGS())`) from
 `x0` and, if that fails or returns a non-finite result, with a deterministic
 multi-start: Fminbox from `x0` plus a deterministic grid of interior points,
 keeping the best finite minimiser. For two parameters, `restarts` is the
-number of grid points per axis.
+number of grid points per axis. `gradient`, if given, is an in-place
+`gradient(G, x)`; otherwise Optim uses finite differences.
 
 Mirrors upstream `two_step_optim`, which falls back from
 `scipy.optimize.minimize` to `dual_annealing`. The stochastic global search is
@@ -227,7 +296,7 @@ rare: `Fminbox` handles the smooth `lik_constant` surface from the
 Magallón-Sanderson start in essentially all real cases.
 """
 function two_step_optim(func, x0::Vector{Float64}, lower::Vector{Float64},
-                        upper::Vector{Float64}; restarts::Int=8)
+                        upper::Vector{Float64}; restarts::Int=8, gradient=nothing)
     # Keep the original optimization box. Only starting points are padded:
     # Fminbox's log barrier requires a strictly interior initial position.
     pad = max.(abs.(lower), abs.(upper)) .* 1e-12 .+ 1e-300
@@ -239,7 +308,7 @@ function two_step_optim(func, x0::Vector{Float64}, lower::Vector{Float64},
         primary[i] == upper[i] && (primary[i] = hi[i])
     end
     try
-        result = Optim.optimize(func, lower, upper, primary, Optim.Fminbox(Optim.LBFGS()))
+        result = _fminbox(func, gradient, lower, upper, primary)
         candidate = Float64.(Optim.minimizer(result))
         if Optim.converged(result) && all(isfinite, candidate) && isfinite(func(candidate))
             return candidate
@@ -271,7 +340,7 @@ function two_step_optim(func, x0::Vector{Float64}, lower::Vector{Float64},
     best_val = Inf
     for s in starts
         try
-            result = Optim.optimize(func, lower, upper, s, Optim.Fminbox(Optim.LBFGS()))
+            result = _fminbox(func, gradient, lower, upper, s)
             candidate = Float64.(Optim.minimizer(result))
             (Optim.converged(result) && all(isfinite, candidate)) || continue
             value = func(candidate)
@@ -344,8 +413,10 @@ function optim_bd(ages::AbstractVector{<:Real}, sampling::Real; min_bound::Float
     # One scratch buffer per clade, reused by every objective evaluation.
     scratch = Vector{Float64}(undef, length(a))
     objective = x -> lik_constant(get_bd(x[1], x[2]), sampling, a; scratch=scratch)
+    rho = Float64(sampling)
+    gradient = (G, x) -> _bd_gradient!(G, objective, x, rho, a)
     result = try
-        two_step_optim(objective, x0, lower, upper)
+        two_step_optim(objective, x0, lower, upper; gradient=gradient)
     catch err
         err isa ArgumentError || rethrow()
         # Extremely large or small ages overflow the likelihood. The model is
@@ -358,9 +429,10 @@ function optim_bd(ages::AbstractVector{<:Real}, sampling::Real; min_bound::Float
                           maximum(scaled))
         scaled_objective = x -> lik_constant(get_bd(x[1], x[2]), sampling, scaled;
                                              scratch=scratch)
+        scaled_gradient = (G, x) -> _bd_gradient!(G, scaled_objective, x, rho, scaled)
         try
             solution = two_step_optim(scaled_objective, [scaled_init, min_bound],
-                                      lower, upper)
+                                      lower, upper; gradient=scaled_gradient)
             b, d = get_bd(solution[1], solution[2])
             [b / scale, d / scale]
         catch err2
@@ -381,12 +453,16 @@ function optim_bd(ages::AbstractVector{<:Real}, sampling::Real; min_bound::Float
         stable_scratch = Vector{Float64}(undef, length(a))
         try
             log_objective = x -> objective((exp(x[1]), x[2]))
+            log_gradient = (G, x) -> begin
+                _bd_gradient!(G, objective, (exp(x[1]), x[2]), rho, a)
+                G[1] *= exp(x[1])
+                G
+            end
             log_lower = [log(lower[1]), lower[2]]
             log_upper = [log(upper[1]), upper[2]]
             log_start = [clamp(log(init_r), log_lower[1] + 1e-10,
                                log_upper[1] - 1e-10), min_bound]
-            refined = Optim.optimize(log_objective, log_lower, log_upper, log_start,
-                                     Optim.Fminbox(Optim.LBFGS()))
+            refined = _fminbox(log_objective, log_gradient, log_lower, log_upper, log_start)
             x = Optim.minimizer(refined)
             candidate = [exp(x[1]), x[2]]
             if Optim.converged(refined) && all(isfinite, candidate) &&
