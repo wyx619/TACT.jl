@@ -48,6 +48,11 @@ const _PRECOMPILE_BACKBONE =
         optim_bd([10.0, 5.0, 0.02], 1.0)
         optim_bd([5e-324, 2.0, 1.7e308, 0.5], 0.06)
         optim_yule([10.0, 5.0, 1.0], 0.5)
+        # A minimum on the box edge makes Fminbox run several outer
+        # iterations, a code path the small clades above never reach.
+        tact._fminbox(x -> (x[1] + 1)^2 + (x[2] - 0.5)^2,
+                      (G, x) -> (G[1] = 2(x[1] + 1); G[2] = 2(x[2] - 0.5); G),
+                      [0.0, 0.0], [1.0, 1.0], [0.5, 0.5])
         get_new_times(MersenneTwister(1), [10.0, 5.0], 0.1, 0.05, 3)
         make_replicates(backbone, tax, rates, 0.8, 1, 2; cores=1)
     end

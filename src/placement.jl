@@ -731,21 +731,25 @@ function _run_replicates!(work, replicates::Integer, cores::Integer)
     replicates >= 1 || throw(ArgumentError("replicates must be >= 1"))
     cores >= 1 || throw(ArgumentError("cores must be >= 1"))
     nworkers = min(cores, Threads.nthreads(), replicates)
+    next_index = Threads.Atomic{Int}(1)
     if nworkers == 1
-        for i in 1:replicates
-            work(i)
-        end
+        _claim_and_run(work, next_index, replicates)
     else
-        next_index = Threads.Atomic{Int}(1)
         @sync for _ in 1:nworkers
-            Threads.@spawn begin
-                while true
-                    i = Threads.atomic_add!(next_index, 1)
-                    i > replicates && break
-                    work(i)
-                end
-            end
+            Threads.@spawn _claim_and_run(work, next_index, replicates)
         end
+    end
+    return nothing
+end
+
+# The worker loop is a named function rather than the spawned closure, so the
+# single-threaded path compiles it too and the package image (built on one
+# thread) covers the threaded path as well.
+function _claim_and_run(work, next_index::Threads.Atomic{Int}, n::Integer)
+    while true
+        i = Threads.atomic_add!(next_index, 1)
+        i > n && break
+        work(i)
     end
     return nothing
 end
