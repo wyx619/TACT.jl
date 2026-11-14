@@ -800,6 +800,13 @@ end
     @test_throws ArgumentError TactItem(
         "X", 2, Any[TactConstraint(["A"])], Any[])   # singleton needs stem=true
     @test_nowarn TactItem("X", 2, Any[TactConstraint(["A"], true)], Any[])
+    @test_throws ArgumentError TactItem(Dict("name" => "X", "missing" => 2,
+        "include" => [Dict("mrca" => ["A", "B"])], "preserve_generic_monophly" => true))
+    @test_throws ArgumentError TactItem(Dict("name" => "X", "missing" => 2,
+        "include" => [Dict("mrca" => ["A"], "stemm" => true)]))
+    @test_throws ArgumentError TactItem(Dict("name" => "X", "missing" => 2,
+        "include" => [Dict("mrca" => ["A", "B"])],
+        "exclude" => [Dict("mrca" => ["A"], "stemm" => true)]))
 
     mktempdir() do d
         p = joinpath(d, "conf.toml")
@@ -812,6 +819,22 @@ end
         """)
         @test length(read_config(p)) == 1
     end
+end
+
+@testset "config: constraint boundaries" begin
+    backbone = read_newick("(((A_a:1,A_b:1):1,(B_a:1,B_b:1):1):2,(C_a:2,C_b:2):2);")
+    @test_throws ArgumentError ensure_mrca(backbone, ["A_a", "missing"])
+    @test_throws ArgumentError ensure_mrca(backbone, String[])
+    inner = ensure_mrca(backbone, ["A_a", "A_b"])
+    @test_throws ArgumentError ensure_mrca(backbone, ["C_a"]; start_node=inner)
+    item = TactItem("added", 3,
+        [TactConstraint(["A_a", "A_b", "B_a", "B_b"])],
+        [TactConstraint(["B_a", "B_b"])]; preserve_generic_monophyly=true)
+    tree = only(run_config(backbone, [item]; replicates=1, seed=42, cores=1))
+    @test tree.ntips == backbone.ntips + 3
+    @test is_binary(tree, tree.root)
+    @test check_ultrametric(tree) === tree
+    @test Set(get_tip_labels(tree, ensure_mrca(tree, ["B_a", "B_b"]))) == Set(["B a", "B b"])
 end
 
 @testset "config: lone singleton placement" begin
@@ -845,6 +868,7 @@ end
     @test all(t -> t.ntips == 11, trees)
     @test all(t -> is_binary(t, t.root), trees)
     @test all(t -> check_ultrametric(t) === t, trees)
+    @test length(run_config(backbone, items; seed=17, cores=1)) == 10
     mktempdir() do d
         p = joinpath(d, "forest.tre")
         write_forest(p, trees)

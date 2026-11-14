@@ -28,7 +28,14 @@ struct TactConstraint
     end
 end
 
+function _check_config_keys(d::AbstractDict, allowed, context)
+    unknown = sort!(string.([k for k in keys(d) if !(k in allowed)]))
+    isempty(unknown) || throw(ArgumentError("unknown $context field(s): " * join(unknown, ", ")))
+    return nothing
+end
+
 function _to_constraint(d::AbstractDict)
+    _check_config_keys(d, ("mrca", "stem"), "constraint")
     return TactConstraint(get(d, "mrca", String[]), Bool(get(d, "stem", false)))
 end
 _to_constraint(c::TactConstraint) = c
@@ -70,6 +77,8 @@ end
 
 """Build a `TactItem` from one `[[tact]]` TOML table (upstream `from_config`)."""
 function TactItem(config::AbstractDict)
+    _check_config_keys(config, ("name", "missing", "include", "exclude",
+                                "preserve_generic_monophyly"), "tact")
     return TactItem(
         config["name"], config["missing"],
         get(config, "include", Any[]), get(config, "exclude", Any[]);
@@ -250,7 +259,7 @@ function do_replicate(backbone::CompactTree, items::Vector{TactItem};
 end
 
 """
-    run_config(backbone, config; replicates=1, seed=nothing, rng,
+    run_config(backbone, config; replicates=10, seed=nothing, rng,
                cores=Threads.nthreads()) -> Vector{CompactTree}
 
 Run a configuration end to end and return the completed trees. `config` may be
@@ -264,7 +273,7 @@ run concurrently. Without a seed, replicates use `rng` sequentially. The
 process-wide BLAS thread setting is not changed; applications may configure it
 to avoid nested parallelism.
 """
-function run_config(backbone::CompactTree, config; replicates::Integer=1,
+function run_config(backbone::CompactTree, config; replicates::Integer=10,
                     seed=nothing, rng::AbstractRNG=Random.default_rng(),
                     cores::Integer=Threads.nthreads())
     replicates >= 1 || throw(ArgumentError("replicates must be >= 1"))
