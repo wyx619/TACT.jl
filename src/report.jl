@@ -118,6 +118,16 @@ function _make_report(path, taxonomy::CompactTree, backbone_tips, replicates::Bo
     return r
 end
 
+# A report with `r`'s taxonomy index and no rows, as `_make_report` would build
+# from the same inputs. The index collections are copied, so reports made from
+# one template never share mutable state.
+function _empty_copy(r::PlacementReport)
+    return PlacementReport(r.path, copy(r.backbone_tips), Vector{Vector{Any}}(), 0,
+                           Dict{String, Vector{String}}(), Dict{String, Vector{Any}}(),
+                           copy(r.expected), copy(r.parents), r.replicates ? 0 : 1,
+                           r.replicates)
+end
+
 """
     Placements(report) -> Placements
 

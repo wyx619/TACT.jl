@@ -398,6 +398,23 @@ end
     @test issorted(t1; rev=true)
     @test all(isfinite, t1)
     @test all(0 <= x <= 3 for x in t1)
+    sorted_ages = sort(ages; rev=true)
+    sorted_before = copy(sorted_ages)
+    rng_sorted, rng_unsorted = MersenneTwister(42), MersenneTwister(42)
+    @test get_new_times(rng_sorted, sorted_ages, 0.5, 0.2, 20) ==
+          get_new_times(rng_unsorted, ages, 0.5, 0.2, 20)
+    @test sorted_ages == sorted_before
+    @test rand(rng_sorted) == rand(rng_unsorted)
+
+    # Reused buffers (stale contents, varying lengths) match fresh calls,
+    # including the RNG state afterwards.
+    buf = tact._TimesBuffers(fill(9.0, 50), fill(9.0, 50), fill(9.0, 50))
+    for (m, told, tyoung) in ((20, nothing, nothing), (3, 3.5, 0.5), (1, nothing, 1.0))
+        ra, rb = MersenneTwister(m), MersenneTwister(m)
+        @test get_new_times(ra, ages, 0.5, 0.2, m; told=told, tyoung=tyoung) ==
+              tact._get_new_times!(buf, rb, ages, 0.5, 0.2, m, told, tyoung)
+        @test rand(ra) == rand(rb)
+    end
 
     # Compare near-critical integration and inverse sampling with BigFloat.
     b, d, t = 0.688972355, 0.688972354, 3.62907
@@ -483,6 +500,16 @@ end
     @test get_age_intervals(t, Int32(2)) === nothing
     unlock_clade!(t, Int32(2))
     @test !is_fully_locked(t, Int32(2))
+
+    # Internal buffered variants agree with the public functions.
+    t = read_newick("(((A:1,B:1):1,C:2):1,(D:0.5,E:0.5):2.5);")
+    stack, ages, sc = Int32[7, 7], [9.0], Float64[]
+    ranges, rsc = [(9.0, 9.0)], Tuple{Float64, Float64}[]
+    for node in Int32.(1:t.nnodes)
+        @test tact._count_leaves(t, node, stack) == length(get_leaf_ids(t, node))
+        @test tact._get_ages!(ages, stack, t, node; scratch=sc) == get_ages(t, node)
+        @test tact._get_min_age!(ranges, stack, t, node; scratch=rsc) == get_min_age(t, node)
+    end
 end
 
 @testset "tree: graft invariants" begin
@@ -619,6 +646,26 @@ end
     t3, _ = make_replicate(bb, tax, rates, 0.8, 7)
     @test write_newick(tree; internal_labels=false) == write_newick(t2; internal_labels=false)
     @test write_newick(tree; internal_labels=false) != write_newick(t3; internal_labels=false)
+
+    # The shared taxonomy index matches direct queries.
+    index = tact._TaxonomyIndex(tax)
+    for node in Int32.(1:tax.nnodes)
+        (tax.is_tip[node] || isempty(tax.node_labels[node])) && continue
+        @test index.species[node] == get_tip_labels(tax, node)
+        labels = Set(tax.node_labels[Int(d)] for d in descendant_nodes(tax, node)
+                     if !tax.is_tip[Int(d)] && !isempty(tax.node_labels[Int(d)]))
+        @test index.descendant_labels[node] == sort(collect(labels))
+    end
+
+    # Reports copied from a shared template equal fresh ones and share no
+    # mutable collections.
+    template = PlacementReport(tax, bb.tip_labels)
+    copy1 = tact._empty_copy(template)
+    for f in fieldnames(PlacementReport)
+        @test getfield(copy1, f) == getfield(template, f)
+    end
+    @test copy1.expected !== template.expected && copy1.parents !== template.parents
+    @test copy1.backbone_tips !== template.backbone_tips
 end
 
 @testset "placement: report and CSV" begin

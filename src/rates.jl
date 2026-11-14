@@ -630,7 +630,21 @@ omit it to use `Random.default_rng()`. Returns times sorted descending.
 """
 function get_new_times(rng::AbstractRNG, ages::AbstractVector{<:Real}, birth::Real,
                        death::Real, missing::Integer; told=nothing, tyoung=nothing)
-    a = collect(Float64, ages)
+    return _get_new_times!(_TimesBuffers(), rng, ages, birth, death, missing, told, tyoung)
+end
+
+# Work arrays for `get_new_times`, reusable across calls by one task.
+struct _TimesBuffers
+    times::Vector{Float64}
+    iv::Vector{Float64}
+    cum::Vector{Float64}
+end
+_TimesBuffers() = _TimesBuffers(Float64[], Float64[], Float64[])
+
+function _get_new_times!(buf::_TimesBuffers, rng::AbstractRNG, ages::AbstractVector{<:Real},
+                         birth::Real, death::Real, missing::Integer, told, tyoung)
+    # `a` is only read, so a Float64 vector need not be copied.
+    a = ages isa Vector{Float64} ? ages : collect(Float64, ages)
     birth, death = Float64(birth), Float64(death)
     tmax = told === nothing ? maximum(a) : Float64(told)
     if !isempty(a)
@@ -641,9 +655,11 @@ function get_new_times(rng::AbstractRNG, ages::AbstractVector{<:Real}, birth::Re
     end
     tmin = tyoung === nothing ? 0.0 : Float64(tyoung)
 
-    sorted = sort(a; rev=true)
-    times = Float64[]
-    sizehint!(times, length(sorted) + 2)
+    # `get_ages` already returns descending ages. Avoid a second copy and sort
+    # on that hot path while retaining the public API for unsorted inputs.
+    sorted = issorted(a; rev=true) ? a : sort(a; rev=true)
+    times = buf.times
+    empty!(times)
     push!(times, tmax)
     @inbounds for x in sorted
         tmax >= x >= tmin && push!(times, x)
@@ -655,26 +671,31 @@ function get_new_times(rng::AbstractRNG, ages::AbstractVector{<:Real}, birth::Re
 
     # `times` never changes inside the loop, so both the integration values and
     # the cumulative rank weights are computed once.
-    iv = Vector{Float64}(undef, n)
+    iv = resize!(buf.iv, n)
     @inbounds @simd for i in 1:n
         iv[i] = intp1(times[i], birth, death)
     end
-    cum = Float64[]
+    cum = buf.cum
+    use_cum = false
     if n > 2
-        distr = Vector{Float64}(undef, n - 1)
+        distr = resize!(cum, n - 1)
         @inbounds @simd for i in 1:(n - 1)
             distr[i] = i * (iv[i] - iv[i + 1])
         end
         dsum = sum(distr)
         if isfinite(dsum) && dsum != 0.0
             @inbounds distr ./= dsum
-            cum = cumsum(distr)
+            # In-place cumulative sum, the same left-to-right order as `cumsum`.
+            @inbounds for i in 2:(n - 1)
+                distr[i] += distr[i - 1]
+            end
+            use_cum = true
         end
     end
 
     while missing > 0
         addrank = 0
-        if !isempty(cum)
+        if use_cum
             r = rand(rng)
             idx = findfirst(>(r), cum)
             addrank = (idx === nothing ? 0 : idx) - 1

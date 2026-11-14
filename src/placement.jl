@@ -245,6 +245,34 @@ function get_new_branching_times(rng::AbstractRNG, rates::Rates, backbone::Compa
                                  taxonomy_node::Int32;
                                  told=nothing, tyoung::Float64=0.0,
                                  min_ccp::Float64=0.8, num_new_times=nothing)
+    return _new_branching_times(_PlacementBuffers(), rng, rates, backbone, backbone_node,
+                                taxonomy, taxonomy_node; told=told, tyoung=tyoung,
+                                min_ccp=min_ccp, num_new_times=num_new_times)
+end
+
+# Work buffers for one `add_missing_taxa` run. Each run owns its buffers; they
+# are never shared between tasks.
+struct _PlacementBuffers
+    stack::Vector{Int32}
+    eligible::Vector{Int32}
+    ages::Vector{Float64}
+    ages_scratch::Vector{Float64}
+    ranges::Vector{Tuple{Float64, Float64}}
+    ranges_scratch::Vector{Tuple{Float64, Float64}}
+    times::_TimesBuffers
+end
+_PlacementBuffers() = _PlacementBuffers(Int32[], Int32[], Float64[], Float64[],
+                                        Tuple{Float64, Float64}[], Tuple{Float64, Float64}[],
+                                        _TimesBuffers())
+
+_min_age!(buf::_PlacementBuffers, tree::CompactTree, node::Int32) =
+    _get_min_age!(buf.ranges, buf.stack, tree, node; scratch=buf.ranges_scratch)
+
+function _new_branching_times(buf::_PlacementBuffers, rng::AbstractRNG, rates::Rates,
+                              backbone::CompactTree, backbone_node::Int32,
+                              taxonomy::CompactTree, taxonomy_node::Int32;
+                              told=nothing, tyoung::Float64=0.0,
+                              min_ccp::Float64=0.8, num_new_times=nothing)
     taxon = taxonomy.node_labels[Int(taxonomy_node)]
     rate = rates[taxon]
     birth, death, ccp = rate.birth, rate.death, rate.ccp
@@ -254,10 +282,13 @@ function get_new_branching_times(rng::AbstractRNG, rates::Rates, backbone::Compa
         told = parent == 0 ? backbone.age[Int(backbone_node)] : backbone.age[Int(parent)]
     end
 
-    n_extant = length(get_leaf_ids(backbone, backbone_node))
-    n_total = length(get_leaf_ids(taxonomy, taxonomy_node))
-    missing = num_new_times === nothing ? n_total - n_extant : Int(num_new_times)
-    ages = get_ages(backbone, backbone_node)
+    n_extant = _count_leaves(backbone, backbone_node, buf.stack)
+    # When the caller provides the count, traversing the entire taxonomy
+    # subtree to calculate it is unnecessary (notably for unsampled clades).
+    missing = num_new_times === nothing ?
+              _count_leaves(taxonomy, taxonomy_node, buf.stack) - n_extant :
+              Int(num_new_times)
+    ages = _get_ages!(buf.ages, buf.stack, backbone, backbone_node; scratch=buf.ages_scratch)
 
     if n_extant == 1 && told === nothing
         parent = backbone.parent_of_node[Int(backbone_node)]
@@ -266,7 +297,7 @@ function get_new_branching_times(rng::AbstractRNG, rates::Rates, backbone::Compa
     if told === nothing
         told = isempty(ages) ? 0.0 : maximum(ages)
     end
-    return get_new_times(rng, ages, birth, death, missing; told=told, tyoung=tyoung)
+    return _get_new_times!(buf.times, rng, ages, birth, death, missing, told, tyoung)
 end
 
 # ---------------------------------------------------------------------------
@@ -549,40 +580,87 @@ by one onto eligible edges. Clades are locked once filled. Mirrors upstream
 function add_missing_taxa(tree::CompactTree, taxonomy::CompactTree, rates::Rates,
                           min_ccp::Float64, report::PlacementReport;
                           rng::AbstractRNG=Random.default_rng())
-    tree.taxon_order = unique(vcat(taxonomy.tip_labels, tree.taxon_order, tree.tip_labels))
-    tree_tips = Set(tree.tip_labels)
-    all_possible_tips = Set(taxonomy.tip_labels)
-    full_clades = Set{String}()
-    graft_eligible = Int32[]
-    graft_stack = Int32[]
+    taxon_order = unique(vcat(taxonomy.tip_labels, tree.taxon_order, tree.tip_labels))
+    return _add_missing_taxa!(tree, taxonomy, _TaxonomyIndex(taxonomy), taxon_order,
+                              rates, min_ccp, report, rng)
+end
 
+# Taxonomy data that does not change between replicates. Built once by
+# `make_replicates` and only read afterwards, so tasks can share it.
+struct _TaxonomyIndex
+    label_to_node::Dict{String, Int32}
+    # Tip labels below each labelled internal node (`get_tip_labels`); empty
+    # for other nodes.
+    species::Vector{Set{String}}
+    # Sorted, unique labels of the labelled internal nodes strictly below each
+    # labelled internal node.
+    descendant_labels::Vector{Vector{String}}
+end
+
+function _TaxonomyIndex(taxonomy::CompactTree)
+    n = taxonomy.nnodes
     label_to_node = Dict{String, Int32}()
-    for node in 1:taxonomy.nnodes
+    for node in 1:n
         taxonomy.is_tip[node] && continue
         lab = taxonomy.node_labels[node]
         isempty(lab) && continue
         haskey(label_to_node, lab) || (label_to_node[lab] = Int32(node))
     end
+    no_species = Set{String}()
+    no_labels = String[]
+    species = fill(no_species, n)
+    descendant_labels = fill(no_labels, n)
+    for node in 1:n
+        (taxonomy.is_tip[node] || isempty(taxonomy.node_labels[node])) && continue
+        id = Int32(node)
+        species[node] = get_tip_labels(taxonomy, id)
+        labels = String[taxonomy.node_labels[Int(d)] for d in descendant_nodes(taxonomy, id)
+                        if !taxonomy.is_tip[Int(d)] && !isempty(taxonomy.node_labels[Int(d)])]
+        isempty(labels) || (descendant_labels[node] = unique!(sort!(labels)))
+    end
+    return _TaxonomyIndex(label_to_node, species, descendant_labels)
+end
+
+function _add_missing_taxa!(tree::CompactTree, taxonomy::CompactTree, index::_TaxonomyIndex,
+                            taxon_order::Vector{String}, rates::Rates, min_ccp::Float64,
+                            report::PlacementReport, rng::AbstractRNG)
+    tree.taxon_order = taxon_order
+    tree_tips = Set(tree.tip_labels)
+    full_clades = Set{String}()
+    buf = _PlacementBuffers()
+    label_to_node = index.label_to_node
+
+    # Each added species adds two nodes and two edges; reserve them up front.
+    # Capacity only: contents and later results are unchanged.
+    n_new = count(s -> !(s in tree_tips), taxonomy.tip_labels)
+    nodes = length(tree.parent_of_node) + 2n_new
+    edges = length(tree.parent_of_edge) + 2n_new
+    for v in (tree.parent_of_node, tree.children, tree.is_tip, tree.node_labels,
+              tree.node_creation_method, tree.node_edge_length, tree.dist_from_root,
+              tree.age, tree.edge_of_child)
+        sizehint!(v, nodes)
+    end
+    for v in (tree.parent_of_edge, tree.child_of_edge, tree.edge_length, tree.edge_locked)
+        sizehint!(v, edges)
+    end
+    sizehint!(tree.tip_ids, length(tree.tip_ids) + n_new)
+    sizehint!(tree.tip_labels, length(tree.tip_labels) + n_new)
 
     for taxon_node in taxonomy.postorder_internal
         taxon_node == taxonomy.root && continue
         taxon = taxonomy.node_labels[Int(taxon_node)]
         isempty(taxon) && continue
 
-        species = get_tip_labels(taxonomy, taxon_node)
+        species = index.species[Int(taxon_node)]
         extant_species = intersect(species, tree_tips)
         ccp = rates[taxon].ccp
 
-        # Only ranks already queued as full clades can match; when nothing is
-        # queued, walking the subtree would be wasted work.
+        # Only ranks already queued as full clades can match; descendant
+        # labels are already sorted and unique.
         clades_to_generate = if isempty(full_clades)
-            Set{String}()
+            String[]
         else
-            intersect(full_clades,
-                      Set(taxonomy.node_labels[Int(d)]
-                          for d in descendant_nodes(taxonomy, taxon_node)
-                          if !taxonomy.is_tip[Int(d)] &&
-                             !isempty(taxonomy.node_labels[Int(d)])))
+            String[c for c in index.descendant_labels[Int(taxon_node)] if c in full_clades]
         end
 
         if isempty(extant_species)
@@ -609,36 +687,36 @@ function add_missing_taxa(tree::CompactTree, taxonomy::CompactTree, rates::Rates
         end
 
         clade_ranks = [(c, _node_depth(taxonomy, label_to_node[c]))
-                       for c in sort(collect(clades_to_generate))]
+                       for c in clades_to_generate]
         Random.shuffle!(rng, clade_ranks)
         sort!(clade_ranks; by=x -> x[2], rev=true, alg=MergeSort)
 
         for (clade, _) in clade_ranks
             full_node = label_to_node[clade]
-            full_node_species = get_tip_labels(taxonomy, full_node)
+            full_node_species = index.species[Int(full_node)]
             if issubset(full_node_species, tree_tips)
                 delete!(full_clades, clade)
                 continue
             end
 
-            times = get_new_branching_times(rng, rates, tree, node, taxonomy, taxon_node;
-                                            tyoung=0.0, min_ccp=min_ccp,
-                                            num_new_times=length(full_node_species))
+            times = _new_branching_times(buf, rng, rates, tree, node, taxonomy, taxon_node;
+                                         tyoung=0.0, min_ccp=min_ccp,
+                                         num_new_times=length(full_node_species))
             parent = tree.parent_of_node[Int(node)]
             parent_age = parent == 0 ? tree.age[Int(node)] : tree.age[Int(parent)]
             if is_fully_locked(tree, node)
-                times2 = get_new_branching_times(rng, rates, tree, node, taxonomy, taxon_node;
-                                                 min_ccp=min_ccp, told=parent_age,
-                                                 tyoung=tree.age[Int(node)], num_new_times=1)
+                times2 = _new_branching_times(buf, rng, rates, tree, node, taxonomy, taxon_node;
+                                              min_ccp=min_ccp, told=parent_age,
+                                              tyoung=tree.age[Int(node)], num_new_times=1)
                 sort!(times)
                 pop!(times)                 # drop the oldest
                 push!(times, times2[1])
             else
-                min_age = get_min_age(tree, node)
+                min_age = _min_age!(buf, tree, node)
                 if min_age > 0 && maximum(times) < min_age
-                    times2 = get_new_branching_times(rng, rates, tree, node, taxonomy,
-                                                     taxon_node; tyoung=min_age,
-                                                     min_ccp=min_ccp, num_new_times=1)
+                    times2 = _new_branching_times(buf, rng, rates, tree, node, taxonomy,
+                                                  taxon_node; tyoung=min_age,
+                                                  min_ccp=min_ccp, num_new_times=1)
                     sort!(times)
                     pop!(times)
                     push!(times, times2[1])
@@ -669,11 +747,12 @@ function add_missing_taxa(tree::CompactTree, taxonomy::CompactTree, rates::Rates
         node = get_monophyletic_node(tree, extant_species)
         node === nothing && throw(ArgumentError(
             "$taxon is no longer monophyletic after adding clades"))
-        times = get_new_branching_times(rng, rates, tree, node, taxonomy, taxon_node;
-                                        tyoung=get_min_age(tree, node), min_ccp=min_ccp)
+        times = _new_branching_times(buf, rng, rates, tree, node, taxonomy, taxon_node;
+                                     tyoung=_min_age!(buf, tree, node),
+                                     min_ccp=min_ccp)
         new_species = String[s for s in species if !(s in tree_tips)]
         sort!(new_species)
-        node = _fill_new_taxa!(tree, node, new_species, times, graft_eligible, graft_stack;
+        node = _fill_new_taxa!(tree, node, new_species, times, buf.eligible, buf.stack;
                                stem=ccp < min_ccp, rng=rng)
         placed!(report, new_species, taxon)
         union!(tree_tips, species)
@@ -698,11 +777,36 @@ seed per replicate.
 """
 function make_replicate(backbone::CompactTree, taxonomy::CompactTree, rates::Rates,
                         min_ccp::Float64, seed::Integer)
+    return _make_replicate(_ReplicateShared(backbone, taxonomy), backbone, taxonomy,
+                           rates, min_ccp, seed)
+end
+
+# Replicate-invariant inputs, built once per `make_replicates` call and only
+# read by the workers. Mutable pieces are copied for each replicate.
+struct _ReplicateShared
+    index::_TaxonomyIndex
+    taxon_order::Vector{String}
+    report::PlacementReport
+end
+
+function _ReplicateShared(backbone::CompactTree, taxonomy::CompactTree)
+    # Tip labels in node order, exactly as `recompute_index!` lists them on
+    # the replicate's copy of the backbone.
+    tips = String[backbone.node_labels[i] for i in 1:backbone.nnodes if backbone.is_tip[i]]
+    taxon_order = unique(vcat(taxonomy.tip_labels, backbone.taxon_order, tips))
+    return _ReplicateShared(_TaxonomyIndex(taxonomy), taxon_order,
+                            PlacementReport(taxonomy, backbone.tip_labels))
+end
+
+function _make_replicate(shared::_ReplicateShared, backbone::CompactTree,
+                         taxonomy::CompactTree, rates::Rates, min_ccp::Float64,
+                         seed::Integer)
     rng = MersenneTwister(seed)
     tree = deepcopy(backbone)
     recompute_index!(tree)
-    report = PlacementReport(taxonomy, backbone.tip_labels)
-    add_missing_taxa(tree, taxonomy, rates, min_ccp, report; rng=rng)
+    report = _empty_copy(shared.report)
+    _add_missing_taxa!(tree, taxonomy, shared.index, copy(shared.taxon_order), rates,
+                       min_ccp, report, rng)
     ladderize!(tree)
     return tree, report
 end
@@ -779,8 +883,9 @@ function make_replicates(backbone::CompactTree, taxonomy::CompactTree, rates::Ra
     cores >= 1 || throw(ArgumentError("cores must be >= 1"))
     trees = Vector{CompactTree}(undef, replicates)
     reports = Vector{PlacementReport}(undef, replicates)
-    work = i -> make_replicate(backbone, taxonomy, rates, min_ccp,
-                               replicate_seed(seed, i - 1))
+    shared = _ReplicateShared(backbone, taxonomy)
+    work = i -> _make_replicate(shared, backbone, taxonomy, rates, min_ccp,
+                                replicate_seed(seed, i - 1))
     _run_replicates!(replicates, cores) do i
         trees[i], reports[i] = work(i)
     end

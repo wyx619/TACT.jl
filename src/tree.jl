@@ -65,6 +65,29 @@ function get_leaf_ids(tree::CompactTree, node::Int32)
     return result
 end
 
+# Number of tips below `node` (`length(get_leaf_ids(...))`), using `stack`.
+function _count_leaves(tree::CompactTree, node::Int32, stack::Vector{Int32})
+    is_tip = tree.is_tip
+    children = tree.children
+    @inbounds is_tip[Int(node)] && return 1
+    empty!(stack)
+    count = 0
+    @inbounds for c in children[Int(node)]
+        push!(stack, c)
+    end
+    while !isempty(stack)
+        n = pop!(stack)
+        @inbounds if is_tip[Int(n)]
+            count += 1
+        else
+            for c in children[Int(n)]
+                push!(stack, c)
+            end
+        end
+    end
+    return count
+end
+
 """
     get_tip_labels(tree, node) -> Set{String}
 
@@ -184,13 +207,22 @@ only used by the `check`/TOML-config commands); we reproduce it here for
 fidelity. Feeds `optim_bd` / `optim_yule` and `get_new_times`.
 """
 function get_ages(tree::CompactTree, node::Int32; include_root::Bool=false)
+    ages = Float64[]
+    sizehint!(ages, 16)
+    return _get_ages!(ages, Int32[], tree, node; include_root=include_root)
+end
+
+# `get_ages` writing into caller-owned `ages` and `stack` buffers; `scratch`
+# is optional sort workspace.
+function _get_ages!(ages::Vector{Float64}, stack::Vector{Int32}, tree::CompactTree,
+                    node::Int32; include_root::Bool=false,
+                    scratch::Union{Nothing, Vector{Float64}}=nothing)
     is_tip = tree.is_tip
     children = tree.children
     age = tree.age
-    ages = Float64[]
-    sizehint!(ages, 16)
+    empty!(ages)
+    empty!(stack)
     @inbounds is_tip[Int(node)] || push!(ages, age[Int(node)])
-    stack = Int32[]
     @inbounds for c in children[Int(node)]
         push!(stack, c)
     end
@@ -206,7 +238,7 @@ function get_ages(tree::CompactTree, node::Int32; include_root::Bool=false)
         end
     end
     include_root && push!(ages, tree.age[Int(node)])
-    sort!(ages; rev=true)
+    sort!(ages; rev=true, scratch=scratch)
     return ages
 end
 
@@ -272,14 +304,24 @@ Union of the age intervals `[child.age, parent.age]` over unlocked edges below
 matching upstream `portion.Interval.atomic`.
 """
 function get_age_intervals(tree::CompactTree, node::Int32)
-    ranges = Tuple{Float64, Float64}[]
+    found, lo, hi = _age_bounds!(Tuple{Float64, Float64}[], Int32[], tree, node)
+    return found ? ClosedInterval(lo, hi) : nothing
+end
+
+# Shared by `get_age_intervals` and `get_min_age`, using caller-owned buffers
+# (`scratch` is optional sort workspace). Returns `(found, lo, hi)`; `found` is
+# false when every edge is locked.
+function _age_bounds!(ranges::Vector{Tuple{Float64, Float64}}, stack::Vector{Int32},
+                      tree::CompactTree, node::Int32;
+                      scratch::Union{Nothing, Vector{Tuple{Float64, Float64}}}=nothing)
     children = tree.children
     edge_of_child = tree.edge_of_child
     edge_locked = tree.edge_locked
     child_of_edge = tree.child_of_edge
     parent_of_edge = tree.parent_of_edge
     age = tree.age
-    stack = Int32[]
+    empty!(ranges)
+    empty!(stack)
     @inbounds for c in children[Int(node)]
         push!(stack, c)
     end
@@ -297,8 +339,8 @@ function get_age_intervals(tree::CompactTree, node::Int32)
             end
         end
     end
-    isempty(ranges) && return nothing
-    sort!(ranges; by=first)
+    isempty(ranges) && return (false, 0.0, 0.0)
+    sort!(ranges; by=first, scratch=scratch)
     lo, hi = ranges[1]
     @inbounds for k in 2:length(ranges)
         l, h = ranges[k]
@@ -306,7 +348,7 @@ function get_age_intervals(tree::CompactTree, node::Int32)
             "Constraint on node $node implies disjoint age interval"))
         hi = max(hi, h)
     end
-    return ClosedInterval(lo, hi)
+    return (true, lo, hi)
 end
 
 """
@@ -315,9 +357,14 @@ end
 Lower bound of the allowable graft ages in a clade, or 0 when the interval is
 empty. Throws `DisjointConstraintError` for disjoint constraints.
 """
-function get_min_age(tree::CompactTree, node::Int32)
-    iv = get_age_intervals(tree, node)
-    return iv === nothing ? 0.0 : leftendpoint(iv)
+get_min_age(tree::CompactTree, node::Int32) =
+    _get_min_age!(Tuple{Float64, Float64}[], Int32[], tree, node)
+
+function _get_min_age!(ranges::Vector{Tuple{Float64, Float64}}, stack::Vector{Int32},
+                       tree::CompactTree, node::Int32;
+                       scratch::Union{Nothing, Vector{Tuple{Float64, Float64}}}=nothing)
+    found, lo, _ = _age_bounds!(ranges, stack, tree, node; scratch=scratch)
+    return found ? lo : 0.0
 end
 
 """
