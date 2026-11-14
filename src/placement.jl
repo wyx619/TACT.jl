@@ -553,6 +553,8 @@ function add_missing_taxa(tree::CompactTree, taxonomy::CompactTree, rates::Rates
     tree_tips = Set(tree.tip_labels)
     all_possible_tips = Set(taxonomy.tip_labels)
     full_clades = Set{String}()
+    graft_eligible = Int32[]
+    graft_stack = Int32[]
 
     label_to_node = Dict{String, Int32}()
     for node in 1:taxonomy.nnodes
@@ -671,8 +673,8 @@ function add_missing_taxa(tree::CompactTree, taxonomy::CompactTree, rates::Rates
                                         tyoung=get_min_age(tree, node), min_ccp=min_ccp)
         new_species = String[s for s in species if !(s in tree_tips)]
         sort!(new_species)
-        node = fill_new_taxa!(tree, node, new_species, times;
-                              stem=ccp < min_ccp, rng=rng)
+        node = _fill_new_taxa!(tree, node, new_species, times, graft_eligible, graft_stack;
+                               stem=ccp < min_ccp, rng=rng)
         placed!(report, new_species, taxon)
         union!(tree_tips, species)
         lock_clade!(tree, node)

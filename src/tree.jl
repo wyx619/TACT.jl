@@ -404,6 +404,14 @@ node itself when it was attached above `recipient`, otherwise `recipient`.
 function graft!(tree::CompactTree, recipient::Int32, graft_age::Float64,
                 leaf_label::AbstractString; stem::Bool=false,
                 rng::AbstractRNG=Random.default_rng(), creation_method::String="")
+    return _graft!(tree, recipient, graft_age, leaf_label, Int32[], Int32[];
+                   stem=stem, rng=rng, creation_method=creation_method)
+end
+
+function _graft!(tree::CompactTree, recipient::Int32, graft_age::Float64,
+                 leaf_label::AbstractString, eligible::Vector{Int32}, stack::Vector{Int32};
+                 stem::Bool=false, rng::AbstractRNG=Random.default_rng(),
+                 creation_method::String="")
     children = tree.children
     edge_of_child = tree.edge_of_child
     edge_locked = tree.edge_locked
@@ -411,8 +419,8 @@ function graft!(tree::CompactTree, recipient::Int32, graft_age::Float64,
     parent_of_edge = tree.parent_of_edge
     age = tree.age
 
-    eligible = Int32[]
-    stack = Int32[]
+    empty!(eligible)
+    empty!(stack)
     @inbounds for c in children[Int(recipient)]
         push!(stack, c)
     end
@@ -490,13 +498,20 @@ Graft one new species per simulated branching time, pairing sorted species
 with descending times (upstream `fill_new_taxa`). Returns the clade crown.
 """
 function fill_new_taxa!(tree::CompactTree, node::Int32, species, times;
-                        stem::Bool=false, rng::AbstractRNG=Random.default_rng())
+                         stem::Bool=false, rng::AbstractRNG=Random.default_rng())
+    return _fill_new_taxa!(tree, node, species, times, Int32[], Int32[]; stem=stem, rng=rng)
+end
+
+function _fill_new_taxa!(tree::CompactTree, node::Int32, species, times,
+                          eligible::Vector{Int32}, stack::Vector{Int32};
+                          stem::Bool=false, rng::AbstractRNG=Random.default_rng())
     spp = sort(String.(species))
     ts = sort(collect(Float64, times); rev=true)
     length(spp) == length(ts) || throw(ArgumentError(
         "species/times length mismatch: $(length(spp)) vs $(length(ts))"))
     for (sp, t) in zip(spp, ts)
-        node = graft!(tree, node, t, sp; stem=stem, rng=rng, creation_method="fill_new_taxa")
+        node = _graft!(tree, node, t, sp, eligible, stack;
+                       stem=stem, rng=rng, creation_method="fill_new_taxa")
     end
     return node
 end

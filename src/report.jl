@@ -234,9 +234,12 @@ report. Rows are prefixed with the replicate number, which is numbered from 1
 as upstream does; summary counts are accumulated over all replicates (upstream
 `PlacementReport.add_replicate`).
 """
-function add_replicate!(r::PlacementReport, replicate::Integer, p::Placements)
-    for row in p.rows
-        push!(r.rows, Any[replicate; row])
+function _add_replicate!(r::PlacementReport, replicate::Integer, p; rows=p.rows)
+    for row in rows
+        out = Vector{Any}(undef, length(row) + 1)
+        out[1] = replicate
+        copyto!(out, 2, row, 1, length(row))
+        push!(r.rows, out)
     end
     r.trees += 1
     r.added += p.added
@@ -249,8 +252,16 @@ function add_replicate!(r::PlacementReport, replicate::Integer, p::Placements)
     return r
 end
 
-add_replicate!(r::PlacementReport, replicate::Integer, p::PlacementReport) =
-    add_replicate!(r, replicate, Placements(p))
+add_replicate!(r::PlacementReport, replicate::Integer, p::Placements) =
+    _add_replicate!(r, replicate, p)
+
+function add_replicate!(r::PlacementReport, replicate::Integer, p::PlacementReport)
+    # Standard rows contain strings and isbits values. For arbitrary mutable
+    # values supplied by a caller, preserve Placements(p)'s deep-copy semantics.
+    safe = all(row -> all(x -> x isa String || isbits(x) || x === nothing, row), p.rows)
+    rows = safe ? p.rows : deepcopy(p.rows)
+    return _add_replicate!(r, replicate, p; rows=rows)
+end
 
 """
     report_summary(report) -> String

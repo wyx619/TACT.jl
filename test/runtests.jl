@@ -74,6 +74,14 @@ end
     @test occursin("BEGIN TREES;\n    TREE 1 = [&R] ((A:1.0,B:1.0):1.0,C:2.0);\nEND;\n", nx)
     @test !occursin("TRANSLATE", nx)
     @test occursin("TREE 1 = ", write_nexus(ts)) && occursin("TREE 2 = ", write_nexus(ts))
+    for internal in (false, true), quoted in (false, true), annotated in (false, true)
+        io = IOBuffer()
+        write_newick(io, t; internal_labels=internal, quote_underscores=quoted, annotations=annotated)
+        @test String(take!(io)) == write_newick(t; internal_labels=internal, quote_underscores=quoted, annotations=annotated)
+    end
+    io = IOBuffer()
+    @test write_nexus(io, ts) === io
+    @test String(take!(io)) == write_nexus(ts)
 end
 
 @testset "io: labels stay verbatim until cleaned" begin
@@ -505,6 +513,20 @@ end
     @test is_binary(t, t.root)
     @test check_ultrametric(t) === t
     @test_throws ArgumentError fill_new_taxa!(t, Int32(1), ["P"], [1.0, 2.0])
+
+    # Compare reusable, initially nonempty buffers against fresh buffers on
+    # each graft; both candidate ordering and subsequent RNG state must match.
+    a = read_newick("((A:1,B:1):1,C:2);")
+    b = deepcopy(a)
+    ra, rb = MersenneTwister(73), MersenneTwister(73)
+    eligible, stack = Int32[999], Int32[999]
+    for (name, age) in zip(("X", "Y", "Z"), (1.8, 1.2, 0.6))
+        graft!(a, a.root, age, name; rng=ra, creation_method="fill_new_taxa")
+        tact._graft!(b, b.root, age, name, eligible, stack; rng=rb, creation_method="fill_new_taxa")
+        @test write_newick(a; annotations=true) == write_newick(b; annotations=true)
+    end
+    @test rand(ra) == rand(rb)
+    assert_consistent(b)
 end
 
 # ---------------------------------------------------------------------------
@@ -722,6 +744,17 @@ end
     agg = PlacementReport(tax, tips; replicates=true)
     add_replicate!(agg, 1, Placements(r))
     add_replicate!(agg, 2, Placements(r))
+    direct = PlacementReport(tax, tips; replicates=true)
+    add_replicate!(direct, 1, r)
+    @test direct.rows == agg.rows[1:n]
+    # A caller can place mutable values in the public Any-typed rows. The
+    # direct overload must preserve the old deep-copy behaviour for those.
+    custom = deepcopy(r)
+    custom.rows[1][1] = ["mutable"]
+    custom_agg = PlacementReport(tax, tips; replicates=true)
+    add_replicate!(custom_agg, 1, custom)
+    push!(custom.rows[1][1], "changed")
+    @test custom_agg.rows[1][2] == ["mutable"]
     @test agg.trees == 2 && agg.added == 2r.added
     @test length(agg.rows[1]) == length(PLACEMENT_FIELDS) + 1
     @test agg.rows[1][1] == 1

@@ -213,9 +213,12 @@ function do_tact!(tree::CompactTree, item::TactItem;
     ages = get_ages(tree, mrca_node; include_root=should_include_root)
     times = get_new_times(rng, ages, birth, death, item.missing;
                           told=maximum(ages), tyoung=get_min_age(tree, mrca_node))
+    graft_eligible = Int32[]
+    graft_stack = Int32[]
     for (idx, t) in enumerate(times)
         new_name = "$(item.name) tact $(idx - 1)"
-        mrca_node = graft!(tree, mrca_node, t, new_name; stem=true, rng=rng)
+        mrca_node = _graft!(tree, mrca_node, t, new_name, graft_eligible, graft_stack;
+                            stem=true, rng=rng)
     end
     return tree
 end
@@ -307,7 +310,8 @@ Write one Newick tree per line (the `.newick.tre` layout of the CLI commands).
 function write_forest(path::AbstractString, trees::AbstractVector{<:CompactTree})
     open(path, "w") do io
         for tree in trees
-            println(io, write_newick(tree; internal_labels=false))
+            write_newick(io, tree; internal_labels=false)
+            println(io)
         end
     end
     return path

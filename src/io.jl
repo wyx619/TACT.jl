@@ -677,43 +677,60 @@ stack. Set `internal_labels=false` to omit taxonomic rank labels, and
 function write_newick(tree::CompactTree; internal_labels::Bool=true,
                       quote_underscores::Bool=false, annotations::Bool=false)
     io = IOBuffer()
-    # Events are node ids (emit a subtree) or literal strings (emit verbatim).
-    events = Vector{Any}()
+    write_newick(io, tree; internal_labels=internal_labels,
+                 quote_underscores=quote_underscores, annotations=annotations)
+    return String(take!(io))
+end
+
+"""Write a Newick tree directly to an `IO` without a trailing newline."""
+function write_newick(io::IO, tree::CompactTree; internal_labels::Bool=true,
+                      quote_underscores::Bool=false, annotations::Bool=false)
+    # Positive events enter nodes, negative events close internal nodes, zero
+    # emits a comma. This keeps the stack concrete even for deep trees.
+    events = Int32[]
     push!(events, tree.root)
     while !isempty(events)
         ev = pop!(events)
-        if ev isa Integer
-            node = Int32(ev)
+        if ev > 0
+            node = ev
             if tree.is_tip[Int(node)]
                 print(io, _newick_label(tree.node_labels[Int(node)];
                                         quote_underscores=quote_underscores))
-                print(io, _branch_length_string(tree, node))
+                _write_branch_length(io, tree, node)
                 if annotations && !isempty(tree.node_creation_method[Int(node)])
                     print(io, "[&creation_method=", tree.node_creation_method[Int(node)], "]")
                 end
             else
                 kids = tree.children[Int(node)]
-                # Push in reverse so popping yields "(", children, ")", label, length.
-                if annotations && !isempty(tree.node_creation_method[Int(node)])
-                    push!(events, "[&creation_method=" * tree.node_creation_method[Int(node)] * "]")
-                end
-                push!(events, _branch_length_string(tree, node))
-                push!(events, internal_labels ?
-                       _newick_label(tree.node_labels[Int(node)];
-                                     quote_underscores=quote_underscores) : "")
-                push!(events, ")")
+                print(io, '(')
+                push!(events, -node)
                 for j in length(kids):-1:1
                     push!(events, kids[j])
-                    j > 1 && push!(events, ",")
+                    j > 1 && push!(events, Int32(0))
                 end
-                push!(events, "(")
             end
+        elseif ev == 0
+            print(io, ',')
         else
-            print(io, ev)
+            node = -ev
+            print(io, ')')
+            internal_labels && print(io, _newick_label(tree.node_labels[Int(node)];
+                                                       quote_underscores=quote_underscores))
+            _write_branch_length(io, tree, node)
+            if annotations && !isempty(tree.node_creation_method[Int(node)])
+                print(io, "[&creation_method=", tree.node_creation_method[Int(node)], "]")
+            end
         end
     end
     print(io, ";")
-    return String(take!(io))
+    return io
+end
+
+function _write_branch_length(io::IO, tree::CompactTree, node::Int32)
+    node == tree.root && return nothing
+    bl = tree.node_edge_length[Int(node)]
+    isnan(bl) || print(io, ':', bl)
+    return nothing
 end
 
 """
@@ -724,8 +741,9 @@ Write a single Newick tree to `path`.
 function write_newick(path::AbstractString, tree::CompactTree; internal_labels::Bool=true,
                       quote_underscores::Bool=false)
     open(path, "w") do io
-        write(io, write_newick(tree; internal_labels=internal_labels,
-                               quote_underscores=quote_underscores) * "\n")
+        write_newick(io, tree; internal_labels=internal_labels,
+                     quote_underscores=quote_underscores)
+        println(io)
     end
 end
 
@@ -742,6 +760,13 @@ Labels follow the stored taxon namespace order, then any remaining tips in
 registration order. Node creation annotations are included when available.
 """
 function write_nexus(trees::Union{CompactTree, AbstractVector{<:CompactTree}})
+    io = IOBuffer()
+    write_nexus(io, trees)
+    return String(take!(io))
+end
+
+"""Write one or more trees in NEXUS format directly to an `IO`."""
+function write_nexus(io::IO, trees::Union{CompactTree, AbstractVector{<:CompactTree}})
     list = trees isa CompactTree ? [trees] : trees
     all_labels = String[]
     for tree in list
@@ -749,7 +774,6 @@ function write_nexus(trees::Union{CompactTree, AbstractVector{<:CompactTree}})
         append!(all_labels, tree.tip_labels)
     end
     labels = unique(all_labels)
-    io = IOBuffer()
     println(io, "#NEXUS")
     println(io)
     println(io, "BEGIN TAXA;")
@@ -763,11 +787,13 @@ function write_nexus(trees::Union{CompactTree, AbstractVector{<:CompactTree}})
     println(io)
     println(io, "BEGIN TREES;")
     for (k, tree) in enumerate(list)
-        println(io, "    TREE ", k, " = [&R] ", write_newick(tree; annotations=true))
+        print(io, "    TREE ", k, " = [&R] ")
+        write_newick(io, tree; annotations=true)
+        println(io)
     end
     println(io, "END;")
     println(io)
-    return String(take!(io))
+    return io
 end
 
 """
