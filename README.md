@@ -19,27 +19,72 @@ Requires Julia 1.9 or later.
 
 ## Quick start
 
+Start Julia with the desired number of threads, for example `julia -t 6`.
+The following example uses the bundled Carangaria data; run it from the
+repository root or replace the paths with your own input files.
+
 ```julia
 using tact
 
+# Read and validate the taxonomy and the dated, ultrametric backbone.
 tax = validate_taxonomy_tree("examples/Carangaria.csv")
-bb  = read_newick(read("examples/Carangaria.tre", String))
+bb = read_newick(read("examples/Carangaria.tre", String))
 validate_backbone(bb, tax)
 
-rates = run_precalcs(tax, bb)                    # birth, death, ccp per rank
-trees, reports = make_replicates(bb, tax, rates, 0.8, 42, 4; cores=4)
+# Estimate birth/death rates once for all replicates.
+min_ccp = 0.8   # minimum crown capture probability
+seed = 42
+cores = 6       # maximum workers; also limited by Julia's thread count
+rates = run_precalcs(tax, bb; min_ccp=min_ccp, cores=cores)
 
+# Generate four independently seeded trees and their placement reports.
+trees, reports = make_replicates(bb, tax, rates, min_ccp, seed, 4; cores=cores)
+
+# Write the first tree, all trees, rates and first placement report.
 write_newick("out.newick.tre", trees[1])
-write("out.nexus.tre", write_nexus(trees))
+open("out.nexus.tre", "w") do io
+    write_nexus(io, trees)       # write directly to IO
+end
 write_rates("out.rates.csv", rates)
 write_placements("out.placements.csv", reports[1])
-check_results(trees[1], bb, tax; output="out.check.csv")
+
+# Check the first tree against the backbone and taxonomy.
+checks = check_results(trees[1], bb, tax; output="out.check.csv", cores=cores)
 ```
 
-`make_replicate(bb, tax, rates, min_ccp, seed)` produces a single tree.
-`make_replicates` runs several with independent seeds derived from `(seed, i)`,
-so results depend only on the seed and index — never on thread count or
-scheduling.
+`make_replicate(bb, tax, rates, min_ccp, seed)` produces one tree and report.
+`make_replicates` derives an independent seed for each replicate from the
+supplied seed and index. For the same inputs and package version, results are
+independent of thread count and scheduling; they need not match Python's RNG.
+The `cores` keyword defaults to `Threads.nthreads()` for `run_precalcs`,
+`make_replicates` and `check_results`.
+
+## Working with outputs
+
+```julia
+# Combine all placement reports; the CSV gains a replicate column.
+aggregate = PlacementReport(tax, bb.tip_labels; replicates=true)
+for (i, report) in enumerate(reports)
+    add_replicate!(aggregate, i, report)
+end
+write_placements("out.all-placements.csv", aggregate)
+println(report_summary(aggregate))
+
+# String and IO forms are both available for Newick and NEXUS.
+newick = write_newick(trees[1])
+nexus = write_nexus(trees)
+open("out.trees.newick", "w") do io
+    for tree in trees
+        write_newick(io, tree)
+        println(io)              # one tree per line
+    end
+end
+```
+
+The multi-replicate function returns all trees and reports in memory. Writing
+to an `IO` avoids constructing an additional complete output string, but does
+not change how replicates are collected. `check_results` checks the tree passed
+to it; call it separately for other replicates when needed.
 
 ## Main API
 

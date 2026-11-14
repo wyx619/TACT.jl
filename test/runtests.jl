@@ -84,6 +84,30 @@ end
     @test String(take!(io)) == write_nexus(ts)
 end
 
+@testset "io: serialization escaping and deep trees" begin
+    labels = ["", "alpha", "A B", "A_B", "O'Brien", "a,b", "(x)", "x[y]",
+              "a:b", "a;b", "a\"b", "a\tb", "a\rb", "a\nb", "雪 蓮", "é"]
+    for quoted in (false, true), s in labels
+        pattern = quoted ? r"[()\[\]':;,_\"\t\r\n]" : r"[()\[\]':;,\"\t\r\n]"
+        expected = occursin(pattern, s) ? "'" * replace(s, "'" => "''") * "'" : replace(s, " " => "_")
+        @test tact._newick_label(s; quote_underscores=quoted) == expected
+    end
+    t = parse_newick("('A B':1,'O''Brien':1,'a,b':1,A_B:1);")
+    t.node_creation_method[2] = "example"
+    for quoted in (false, true), internal in (false, true), annotated in (false, true)
+        expected = write_newick(t; quote_underscores=quoted, internal_labels=internal, annotations=annotated)
+        io = IOBuffer()
+        write_newick(io, t; quote_underscores=quoted, internal_labels=internal, annotations=annotated)
+        @test String(take!(io)) == expected
+    end
+    @test occursin("[&creation_method=example]", write_nexus(t))
+    io = IOBuffer(); write_nexus(io, t)
+    @test String(take!(io)) == write_nexus(t)
+    deep = parse_newick(repeat("(", 3000) * "A" * repeat(")", 3000) * ";")
+    io = IOBuffer(); write_newick(io, deep)
+    @test String(take!(io)) == write_newick(deep)
+end
+
 @testset "io: labels stay verbatim until cleaned" begin
     # parse_newick preserves the original spelling; read_newick normalises it.
     raw = parse_newick("(Gobius_niger:1,Gobius niger 2:1);")

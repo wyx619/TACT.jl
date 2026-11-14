@@ -647,6 +647,18 @@ comes out as `'__TAXONOMIC_ROOT__'`).
 """
 function _newick_label(label::AbstractString; quote_underscores::Bool=false)
     s = String(label)
+    # Most labels are already safe; avoid regex and replacement allocations.
+    # Unusual labels still use the original quoting and escaping rules below.
+    needs_formatting = false
+    for c in s
+        if c == ' ' || c == '(' || c == ')' || c == '[' || c == ']' ||
+           c == '\'' || c == ':' || c == ';' || c == ',' || c == '"' ||
+           c == '\t' || c == '\r' || c == '\n' || (quote_underscores && c == '_')
+            needs_formatting = true
+            break
+        end
+    end
+    needs_formatting || return s
     pattern = quote_underscores ? r"[()\[\]':;,_\"\t\r\n]" : r"[()\[\]':;,\"\t\r\n]"
     if occursin(pattern, s)
         return "'" * replace(s, "'" => "''") * "'"
