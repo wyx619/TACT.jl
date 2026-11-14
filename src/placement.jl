@@ -282,13 +282,14 @@ function _new_branching_times(buf::_PlacementBuffers, rng::AbstractRNG, rates::R
         told = parent == 0 ? backbone.age[Int(backbone_node)] : backbone.age[Int(parent)]
     end
 
-    n_extant = _count_leaves(backbone, backbone_node, buf.stack)
+    n_extant = _ages_and_leaf_count!(buf.ages, buf.stack, backbone, backbone_node;
+                                      scratch=buf.ages_scratch)
     # When the caller provides the count, traversing the entire taxonomy
     # subtree to calculate it is unnecessary (notably for unsampled clades).
     missing = num_new_times === nothing ?
               _count_leaves(taxonomy, taxonomy_node, buf.stack) - n_extant :
               Int(num_new_times)
-    ages = _get_ages!(buf.ages, buf.stack, backbone, backbone_node; scratch=buf.ages_scratch)
+    ages = buf.ages
 
     if n_extant == 1 && told === nothing
         parent = backbone.parent_of_node[Int(backbone_node)]

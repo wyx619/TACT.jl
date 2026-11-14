@@ -508,6 +508,8 @@ end
     for node in Int32.(1:t.nnodes)
         @test tact._count_leaves(t, node, stack) == length(get_leaf_ids(t, node))
         @test tact._get_ages!(ages, stack, t, node; scratch=sc) == get_ages(t, node)
+        @test tact._ages_and_leaf_count!(ages, stack, t, node; scratch=sc) == length(get_leaf_ids(t, node))
+        @test ages == get_ages(t, node)
         @test tact._get_min_age!(ranges, stack, t, node; scratch=rsc) == get_min_age(t, node)
     end
 end

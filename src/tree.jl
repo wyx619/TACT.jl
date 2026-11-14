@@ -242,6 +242,30 @@ function _get_ages!(ages::Vector{Float64}, stack::Vector{Int32}, tree::CompactTr
     return ages
 end
 
+# Collect the same internal ages as `_get_ages!` while counting tips in the
+# same walk. The buffers belong to the caller and are cleared on every call.
+function _ages_and_leaf_count!(ages::Vector{Float64}, stack::Vector{Int32},
+                               tree::CompactTree, node::Int32;
+                               scratch::Union{Nothing, Vector{Float64}}=nothing)
+    empty!(ages)
+    empty!(stack)
+    push!(stack, node)
+    count = 0
+    while !isempty(stack)
+        n = pop!(stack)
+        @inbounds if tree.is_tip[Int(n)]
+            count += 1
+        else
+            push!(ages, tree.age[Int(n)])
+            for child in tree.children[Int(n)]
+                push!(stack, child)
+            end
+        end
+    end
+    sort!(ages; rev=true, scratch=scratch)
+    return count
+end
+
 """
     is_binary(tree, node) -> Bool
 
