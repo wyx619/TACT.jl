@@ -1,107 +1,61 @@
 # TACT.jl
 
-Julia rebuild of [TACT](https://github.com/jonchang/tact) (Taxonomic Addition for
-Complete Trees): stochastic polytomy resolution for incomplete phylogenies.
+[中文](README_zh.md) · [Documentation](doc/README.md)
 
-TACT estimates birth–death–sampling rates across an ultrametric backbone
-phylogeny and simulates branching times for unsampled taxa, placing them
-compatibly using a taxonomy.
+A Julia library for [TACT](https://github.com/jonchang/tact), which adds unsampled species to a dated backbone phylogeny using taxonomic constraints and a birth–death process.
 
+TACT.jl estimates rates from the sampled backbone, simulates branching times and places missing species in taxonomically compatible clades. It returns completed trees and placement reports, and provides validation, configuration and Newick/NEXUS output.
 
-## Install
+## Installation
 
 ```julia
 using Pkg
 Pkg.add(url="https://github.com/wyx619/tact.jl")
 ```
 
-Requires Julia 1.9 or later.
-
 ## Quick start
 
-Start Julia with the desired number of threads, for example `julia -t 6`.
-The following example uses the bundled Carangaria data; run it from the
-repository root or replace the paths with your own input files.
+Start Julia with the desired number of threads, for example `julia -t 6`. Run the example from the repository root, or replace the paths with your own taxonomy and backbone files.
 
 ```julia
 using tact
 
-# Read and validate the taxonomy and the dated, ultrametric backbone.
+# Load and validate the taxonomy and dated backbone.
 tax = validate_taxonomy_tree("examples/Carangaria.csv")
 bb = read_newick(read("examples/Carangaria.tre", String))
 validate_backbone(bb, tax)
 
-# Estimate birth/death rates once for all replicates.
-min_ccp = 0.8   # minimum crown capture probability
-seed = 42
-cores = 6       # maximum workers; also limited by Julia's thread count
+# Estimate rates once, then generate four independent replicates.
+min_ccp, seed, cores = 0.8, 42, 6
 rates = run_precalcs(tax, bb; min_ccp=min_ccp, cores=cores)
-
-# Generate four independently seeded trees and their placement reports.
 trees, reports = make_replicates(bb, tax, rates, min_ccp, seed, 4; cores=cores)
 
-# Write the first tree, all trees, rates and first placement report.
-write_newick("out.newick.tre", trees[1])
+# Save the trees and first placement report; check the first tree.
+write_forest("out.newick.tre", trees)
 open("out.nexus.tre", "w") do io
-    write_nexus(io, trees)       # write directly to IO
+    write_nexus(io, trees)
 end
 write_rates("out.rates.csv", rates)
 write_placements("out.placements.csv", reports[1])
-
-# Check the first tree against the backbone and taxonomy.
 checks = check_results(trees[1], bb, tax; output="out.check.csv", cores=cores)
 ```
 
-`make_replicate(bb, tax, rates, min_ccp, seed)` produces one tree and report.
-`make_replicates` derives an independent seed for each replicate from the
-supplied seed and index. For the same inputs and package version, results are
-independent of thread count and scheduling; they need not match Python's RNG.
-The `cores` keyword defaults to `Threads.nthreads()` for `run_precalcs`,
-`make_replicates` and `check_results`.
+The placement report and check above describe the first tree. See [output and checks](doc/outputs.md) for aggregating reports and checking other replicates.
 
-## Working with outputs
+## Inputs and reproducibility
 
-```julia
-# Combine all placement reports; the CSV gains a replicate column.
-aggregate = PlacementReport(tax, bb.tip_labels; replicates=true)
-for (i, report) in enumerate(reports)
-    add_replicate!(aggregate, i, report)
-end
-write_placements("out.all-placements.csv", aggregate)
-println(report_summary(aggregate))
+- Provide a taxonomy as a CSV with ranks from broadest to narrowest and species in the final column, or as a Newick taxonomy tree.
+- The backbone must be a binary, dated, ultrametric Newick tree. Backbone species must occur in the taxonomy unless explicitly declared as outgroups. `validate_backbone` aligns names in place; review names and synonyms before analysis.
+- For the same inputs, package version and seed, replicate results do not depend on thread count or scheduling. `cores` limits concurrency and defaults to Julia's thread count. Python TACT uses a different RNG and optimizer, so its trees need not match.
+- `make_replicates` returns all trees and reports in memory. For explicit MRCA constraints instead of a taxonomy-driven run, see [TOML configuration](doc/config.md).
 
-# String and IO forms are both available for Newick and NEXUS.
-newick = write_newick(trees[1])
-nexus = write_nexus(trees)
-open("out.trees.newick", "w") do io
-    for tree in trees
-        write_newick(io, tree)
-        println(io)              # one tree per line
-    end
-end
-```
+## Documentation
 
-The multi-replicate function returns all trees and reports in memory. Writing
-to an `IO` avoids constructing an additional complete output string, but does
-not change how replicates are collected. `check_results` checks the tree passed
-to it; call it separately for other replicates when needed.
-
-## Main API
-
-| Group | Functions |
-|---|---|
-| Trees / IO | `read_newick`, `read_trees`, `parse_newick`, `write_newick`, `write_nexus`, `CompactTree`, `recompute_index!` |
-| Names | `clean_name`, `name_key`, `written_name`, `adopt_names!`, `spelling_clashes` |
-| Taxonomy | `read_taxonomy`, `to_newick`, `build_taxonomic_tree`, `TaxonomyError` |
-| Validation | `check_binary`, `check_branch_lengths`, `check_ultrametric`, `validate_backbone`, `validate_taxonomy_tree` |
-| Rates | `Rate`, `Rates`, `run_precalcs`, `optim_bd`, `optim_yule`, `lik_constant`, `p0`, `p1`, `crown_capture_probability`, `get_new_times` |
-| Placement | `make_replicate`, `make_replicates`, `add_missing_taxa`, `graft!`, `graft_clade!`, `lock_clade!`, `fill_new_taxa!`, `ladderize!` |
-| Reports | `PlacementReport`, `report_summary`, `write_rates`, `write_placements` |
-| Checks | `check_results`, `analyze_taxon`, `count_newick_trees` |
-| Config | `read_config`, `run_config`, `do_tact!`, `write_forest` |
-
-
+- [Getting started](doc/quickstart.md) and [inputs and validation](doc/inputs.md)
+- [Placement and reproducibility](doc/placement.md), [output and checks](doc/outputs.md)
+- [TOML configuration](doc/config.md), [API reference](doc/api.md), [troubleshooting](doc/troubleshooting.md)
+- [Complete example](doc/examples/README.md) · [中文文档](doc/README_zh.md)
 
 ## License
 
-MIT
+MIT; see [LICENSE](LICENSE).
