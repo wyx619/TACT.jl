@@ -58,6 +58,8 @@ end
 Split one CSV line, honouring double-quoted fields with doubled-quote escapes.
 """
 function _split_csv_line(line::AbstractString)
+    # Unquoted rows need no CSV unescaping; retain the full parser for quotes.
+    occursin('"', line) || return String.(split(line, ','; keepempty=true))
     cells = String[]
     buf = IOBuffer()
     in_quotes = false
@@ -158,6 +160,7 @@ function read_taxonomy(path::AbstractString; fill_empty::Bool=false)
     # line where it first appeared. Dict iteration is not ordered in Julia, so
     # keep the spellings in a vector to preserve first-appearance order.
     spellings = Dict{String, Vector{Tuple{String, Int}}}()
+    name_keys = Dict{String, String}()
     raw_records = Vector{Tuple{Int, Vector{String}, String}}()
     species_keys = Set{String}()
 
@@ -183,10 +186,15 @@ function read_taxonomy(path::AbstractString; fill_empty::Bool=false)
         end
         for name in cells
             isempty(name) && continue
-            list = get!(spellings, name_key(name), Vector{Tuple{String, Int}}())
+            key = get!(name_keys, name) do
+                name_key(name)
+            end
+            list = get!(spellings, key) do
+                Vector{Tuple{String, Int}}()
+            end
             any(t -> t[1] == name, list) || push!(list, (name, lineno))
         end
-        push!(species_keys, name_key(species))
+        push!(species_keys, name_keys[species])
         push!(raw_records, (lineno, ranks, species))
     end
 
@@ -206,7 +214,7 @@ function read_taxonomy(path::AbstractString; fill_empty::Bool=false)
     records = Vector{Tuple{Int, Vector{String}, String}}()
     filled = 0
     for (lineno, raw_ranks, raw_species) in raw_records
-        key = name_key(raw_species)
+        key = name_keys[raw_species]
         list = spellings[key]
         first = list[1][1]
         if raw_species != first
@@ -219,7 +227,7 @@ function read_taxonomy(path::AbstractString; fill_empty::Bool=false)
             end
             continue
         end
-        ranks = [isempty(name) ? "" : spelling[name_key(name)] for name in raw_ranks]
+        ranks = [isempty(name) ? "" : spelling[name_keys[name]] for name in raw_ranks]
         species = spelling[key]
         if !all(!isempty, ranks)
             filled += _fill_empty!(ranks, species, rank_names)
@@ -234,9 +242,9 @@ function read_taxonomy(path::AbstractString; fill_empty::Bool=false)
     for (_, ranks, species) in records
         for (i, name) in enumerate(ranks)
             isempty(name) && continue
-            push!(get!(levels, name, Set{Int}()), i - 1)
+            push!(get!(Set{Int}, levels, name), i - 1)
         end
-        push!(get!(levels, species, Set{Int}()), n_ranks)
+        push!(get!(Set{Int}, levels, species), n_ranks)
     end
     renamed = Dict{Tuple{String, String}, String}()
     for (name, found_at) in levels

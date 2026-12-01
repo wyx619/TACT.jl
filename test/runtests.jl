@@ -284,6 +284,9 @@ end
 end
 
 @testset "taxonomy: errors and edge cases" begin
+    @test tact._split_csv_line("") == [""]
+    @test tact._split_csv_line(",A,,雪,") == ["", "A", "", "雪", ""]
+    @test tact._split_csv_line("\"A,B\",\"C\"\"D\",") == ["A,B", "C\"D", ""]
     mktempdir() do dir
         function put(name, content)
             p = joinpath(dir, name)
@@ -312,6 +315,24 @@ end
         @test !isempty(rt.renamed)
         @test occursin("Cichla_subgenus", to_newick(rt))
         @test !isempty(taxonomy_changes(rt))
+
+        # Repeated spelling variants must preserve first occurrence and line
+        # diagnostics when name keys are reused during CSV parsing.
+        variants = put("variants.csv", "family,genus,species\n" *
+                       "F,Genus A,Genus A one\nF,Genus_A,Genus A two\n")
+        vt = read_taxonomy(variants)
+        @test vt.respelled["Genus A"] == [("Genus A", 2), ("Genus_A", 3)]
+        @test occursin("Genus_A", to_newick(vt))
+        bad = put("variants-error.csv", "family,genus,species\n" *
+                  "F,G,Some Species\nF,G,Some_Species\nF,G,Some_Species\n")
+        err = try
+            read_taxonomy(bad)
+            nothing
+        catch e
+            e
+        end
+        @test err isa TaxonomyError
+        @test err.problems == ["line 3: Some_Species is spelled Some Species on line 2; spell each species the same way on every line"]
     end
 end
 
