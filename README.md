@@ -42,19 +42,22 @@ checks = check_results(trees[1], bb, tax; output="out.check.csv", cores=cores)
 
 The placement report and check above describe the first tree. See [output and checks](doc/outputs.md) for aggregating reports and checking other replicates.
 
-## Inputs and reproducibility
-
-- Provide a taxonomy as a CSV with ranks from broadest to narrowest and species in the final column, or as a Newick taxonomy tree.
-- The backbone must be a binary, dated, ultrametric Newick tree. Backbone species must occur in the taxonomy unless explicitly declared as outgroups. `validate_backbone` aligns names in place; review names and synonyms before analysis.
-- For the same inputs, package version and seed, replicate results do not depend on thread count or scheduling. `cores` limits concurrency and defaults to Julia's thread count. Python TACT uses a different RNG and optimizer, so its trees need not match.
-- `make_replicates` returns all trees and reports in memory. For explicit MRCA constraints instead of a taxonomy-driven run, see [TOML configuration](doc/config.md).
-
 ## Documentation
 
 - [Getting started](doc/quickstart.md) and [inputs and validation](doc/inputs.md)
 - [Placement and reproducibility](doc/placement.md), [output and checks](doc/outputs.md)
 - [TOML configuration](doc/config.md), [API reference](doc/api.md), [troubleshooting](doc/troubleshooting.md)
 - [Complete example](doc/examples/README.md) · [中文文档](doc/README_zh.md)
+
+## Command line
+
+From the repository root, run a command through `cli.jl`:
+
+```powershell
+julia --project=. -t 6 cli.jl tact_add_config --backbone backbone.tre --config constraints.toml --output result --seed 42
+```
+
+The four commands are `tact_add_taxa`, `tact_add_config`, `tact_build_taxonomic_tree` and `tact_check_results`. Use `--help` after a command for its options. Set Julia threads with `-t`. Newick input and Newick and NEXUS output are supported. See the [CLI guide](doc/cli.md).
 
 ## License
 

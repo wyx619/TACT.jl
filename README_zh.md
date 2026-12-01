@@ -42,19 +42,22 @@ checks = check_results(trees[1], bb, tax; output="out.check.csv", cores=cores)
 
 上面的放置报告和检查结果对应第一棵树。如何合并报告及检查其他重复，见[输出与检查](doc/outputs_zh.md)。
 
-## 输入与可复现性
-
-- 分类信息可使用 CSV（阶元从高到低排列、最后一列为物种）或 Newick 分类树。
-- 骨干树必须是二叉、有年代且超度量的 Newick 树。骨干树物种须存在于分类树中，除非明确指定为外群。`validate_backbone` 会原位对齐名称；分析前请核对名称和异名。
-- 输入、包版本和种子相同时，重复结果不受线程数或调度顺序影响。`cores` 限制并发，默认使用 Julia 的线程数。Python TACT 的随机数生成器和优化器不同，生成的树不一定相同。
-- `make_replicates` 在内存中返回所有树和报告。如需使用明确的 MRCA 约束代替分类驱动流程，见 [TOML 配置](doc/config_zh.md)。
-
 ## 文档
 
 - [快速入门](doc/quickstart_zh.md)和[输入与校验](doc/inputs_zh.md)
 - [物种放置与可复现性](doc/placement_zh.md)、[输出与检查](doc/outputs_zh.md)
 - [TOML 配置](doc/config_zh.md)、[API 参考](doc/api_zh.md)、[常见问题](doc/troubleshooting_zh.md)
 - [完整示例](doc/examples/README_zh.md) · [English documentation](doc/README.md)
+
+## 命令行
+
+在仓库根目录通过 `cli.jl` 调用命令：
+
+```powershell
+julia --project=. -t 6 cli.jl tact_add_config --backbone backbone.tre --config constraints.toml --output result --seed 42
+```
+
+支持 `tact_add_taxa`、`tact_add_config`、`tact_build_taxonomic_tree` 和 `tact_check_results` 四个命令；在命令后加 `--help` 可查看选项。通过 `-t` 设置 Julia 线程。支持 Newick 输入及 Newick 和 NEXUS 输出。详见[命令行指南](doc/cli_zh.md)。
 
 ## 许可证
 

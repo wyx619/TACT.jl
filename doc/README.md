@@ -5,6 +5,7 @@
 | Task | Guide |
 |---|---|
 | Run an analysis | [Getting started](quickstart.md) |
+| Run commands from a terminal | [Command line](cli.md) |
 | Prepare taxonomy and backbone | [Inputs and validation](inputs.md) |
 | Configure rates and replicates | [Placement and reproducibility](placement.md) |
 | Save trees and interpret reports | [Output and checks](outputs.md) |

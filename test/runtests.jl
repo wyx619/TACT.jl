@@ -4,6 +4,8 @@ using LinearAlgebra
 using NewickTree
 using tact
 
+include("cli.jl")
+
 @testset "module" begin
     @test tact isa Module
     @test DisjointConstraintError <: TactError
