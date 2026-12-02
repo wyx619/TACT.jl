@@ -629,7 +629,9 @@ function _add_missing_taxa!(tree::CompactTree, taxonomy::CompactTree, index::_Ta
     tree_tips = Set(tree.tip_labels)
     full_clades = Set{String}()
     buf = _PlacementBuffers()
+    graft_upper = Float64[]
     label_to_node = index.label_to_node
+    initially_binary = is_binary(tree, tree.root)
 
     # Each added species adds two nodes and two edges; reserve them up front.
     # Capacity only: contents and later results are unchanged.
@@ -725,11 +727,18 @@ function _add_missing_taxa!(tree::CompactTree, taxonomy::CompactTree, index::_Ta
             end
 
             stem = is_fully_locked(tree, node) || ccp < min_ccp
+            first_new = tree.nnodes + 1
             node = graft_clade!(tree, node, times, full_node_species; stem=stem, rng=rng)
             placed!(report, full_node_species, taxon; new_clade=clade)
             union!(tree_tips, full_node_species)
             delete!(full_clades, clade)
-            is_binary(tree, node) || throw(ArgumentError("Tree is not binary!"))
+            # Splitting an edge preserves the child counts of existing nodes.
+            binary = if initially_binary
+                all(i -> tree.is_tip[i] || length(tree.children[i]) == 2, first_new:tree.nnodes)
+            else
+                is_binary(tree, node)
+            end
+            binary || throw(ArgumentError("Tree is not binary!"))
         end
 
         # The loop never reads `extant_species`, so recompute it once here
@@ -754,11 +763,11 @@ function _add_missing_taxa!(tree::CompactTree, taxonomy::CompactTree, index::_Ta
         new_species = String[s for s in species if !(s in tree_tips)]
         sort!(new_species)
         node = _fill_new_taxa!(tree, node, new_species, times, buf.eligible, buf.stack;
-                               stem=ccp < min_ccp, rng=rng)
+                               stem=ccp < min_ccp, rng=rng, upper_buffer=graft_upper)
         placed!(report, new_species, taxon)
         union!(tree_tips, species)
         lock_clade!(tree, node)
-        is_binary(tree, node) || throw(ArgumentError("Tree is not binary!"))
+        initially_binary || is_binary(tree, node) || throw(ArgumentError("Tree is not binary!"))
     end
 
     is_binary(tree, tree.root) || throw(ArgumentError("Tree is not binary!"))

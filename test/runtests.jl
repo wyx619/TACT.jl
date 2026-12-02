@@ -605,6 +605,53 @@ end
     assert_consistent(b)
 end
 
+@testset "tree: indexed graft candidates" begin
+    # In the first tree, the negative edge leads from a node of age 1 to a
+    # node of age 3, so pruning by the age of the visited node would fail.
+    for (newick, recipient, ages, stem) in (
+            ("(((A:3,B:3):-2,C:1):2,D:3);", Int32(1), (2.0, 1.25, 1.25), false),
+            ("((A:1,B:1):1,C:2);", Int32(2), (1.6, 1.6, 0.75), true))
+        a = read_newick(newick)
+        stem && lock_clade!(a, recipient)
+        b = deepcopy(a)
+        ra, rb = MersenneTwister(42), MersenneTwister(42)
+        upper = Vector{Float64}(undef, b.nnodes + 2length(ages))
+        ref, eligible, stack = Int32[], Int32[], Int32[]
+        tact._build_graft_upper!(upper, b, recipient, stack)
+        ca = cb = recipient
+        for (i, age) in enumerate(ages)
+            ca = tact._graft!(a, ca, age, "new$i", ref, stack; stem, rng=ra)
+            cb = tact._graft!(b, cb, age, "new$i", eligible, stack; stem, rng=rb, upper)
+            @test eligible == ref
+            @test ca == cb && ra == rb
+            @test write_newick(a) == write_newick(b)
+            if i == 1
+                if stem
+                    @test cb != recipient
+                else
+                    @test b.edge_of_child[tip_id(b, "A")] in eligible
+                end
+            end
+        end
+        @test_throws ArgumentError tact._graft!(b, cb, 99.0, "invalid", eligible, stack;
+                                               stem, rng=rb, upper)
+        @test ra == rb && write_newick(a) == write_newick(b)
+    end
+
+    # Exercise the actual entry point with a batch large enough to build bounds.
+    a = read_newick("((A:1,B:1):1,C:2);")
+    b = deepcopy(a)
+    ra, rb = MersenneTwister(73), MersenneTwister(73)
+    species = sort!(["new$i" for i in 1:20])
+    ages = range(1.9, 0.1; length=length(species))
+    for (name, age) in zip(species, ages)
+        graft!(a, a.root, age, name; rng=ra, creation_method="fill_new_taxa")
+    end
+    fill_new_taxa!(b, b.root, species, ages; rng=rb)
+    @test write_newick(a; annotations=true) == write_newick(b; annotations=true)
+    @test ra == rb
+end
+
 # ---------------------------------------------------------------------------
 # Stage 3: placement
 # ---------------------------------------------------------------------------

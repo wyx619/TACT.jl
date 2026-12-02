@@ -479,10 +479,42 @@ function graft!(tree::CompactTree, recipient::Int32, graft_age::Float64,
                    stem=stem, rng=rng, creation_method=creation_method)
 end
 
+# Upper endpoint of any unlocked edge strictly below node. Use actual edge
+# endpoints: a node's own age need not bound its descendants' ages.
+function _refresh_graft_upper!(upper::Vector{Float64}, tree::CompactTree, node::Int32)
+    oldest = -Inf
+    @inbounds for child in tree.children[node]
+        edge = tree.edge_of_child[child]
+        if edge != 0 && !tree.edge_locked[edge]
+            endpoint = tree.age[tree.parent_of_edge[edge]]
+            endpoint > oldest && (oldest = endpoint)
+        end
+        descendant_upper = upper[child]
+        descendant_upper > oldest && (oldest = descendant_upper)
+    end
+    @inbounds upper[node] = oldest
+    return nothing
+end
+
+function _build_graft_upper!(upper::Vector{Float64}, tree::CompactTree,
+                             recipient::Int32, order::Vector{Int32})
+    empty!(order)
+    push!(order, recipient)
+    i = 1
+    while i <= length(order)
+        append!(order, tree.children[order[i]])
+        i += 1
+    end
+    for node in Iterators.reverse(order)
+        _refresh_graft_upper!(upper, tree, node)
+    end
+    return nothing
+end
+
 function _graft!(tree::CompactTree, recipient::Int32, graft_age::Float64,
                  leaf_label::AbstractString, eligible::Vector{Int32}, stack::Vector{Int32};
                  stem::Bool=false, rng::AbstractRNG=Random.default_rng(),
-                 creation_method::String="")
+                 creation_method::String="", upper::Union{Nothing, Vector{Float64}}=nothing)
     children = tree.children
     edge_of_child = tree.edge_of_child
     edge_locked = tree.edge_locked
@@ -503,8 +535,10 @@ function _graft!(tree::CompactTree, recipient::Int32, graft_age::Float64,
             p = parent_of_edge[Int(e)]
             age[Int(c)] <= graft_age <= age[Int(p)] && push!(eligible, e)
         end
-        for c in children[Int(n)]
-            push!(stack, c)
+        if upper === nothing || !(upper[n] < graft_age)
+            for c in children[Int(n)]
+                push!(stack, c)
+            end
         end
     end
     stem_edge = edge_of_child[Int(recipient)]
@@ -559,6 +593,19 @@ function _graft!(tree::CompactTree, recipient::Int32, graft_age::Float64,
     tree.nedges += 2
 
     _append_derived!(tree, Int(g), 2, Int(seed))
+    if upper !== nothing
+        upper[l] = -Inf
+        _refresh_graft_upper!(upper, tree, g)
+        # Stem grafts expand the indexed subtree to g. Its parent is outside
+        # that subtree, and the stem itself is checked against live ages.
+        if !attached_above
+            while true
+                _refresh_graft_upper!(upper, tree, seed)
+                seed == recipient && break
+                seed = tree.parent_of_node[seed]
+            end
+        end
+    end
     return attached_above ? g : recipient
 end
 
@@ -575,14 +622,23 @@ end
 
 function _fill_new_taxa!(tree::CompactTree, node::Int32, species, times,
                           eligible::Vector{Int32}, stack::Vector{Int32};
-                          stem::Bool=false, rng::AbstractRNG=Random.default_rng())
+                          stem::Bool=false, rng::AbstractRNG=Random.default_rng(),
+                          upper_buffer::Vector{Float64}=Float64[])
     spp = sort(String.(species))
     ts = sort(collect(Float64, times); rev=true)
     length(spp) == length(ts) || throw(ArgumentError(
         "species/times length mismatch: $(length(spp)) vs $(length(ts))"))
+    # Small batches do not amortize the initial walk over the subtree.
+    upper = if length(spp) >= 20
+        resize!(upper_buffer, tree.nnodes + 2length(spp))
+        _build_graft_upper!(upper_buffer, tree, node, stack)
+        upper_buffer
+    else
+        nothing
+    end
     for (sp, t) in zip(spp, ts)
         node = _graft!(tree, node, t, sp, eligible, stack;
-                       stem=stem, rng=rng, creation_method="fill_new_taxa")
+                        stem=stem, rng=rng, creation_method="fill_new_taxa", upper=upper)
     end
     return node
 end
